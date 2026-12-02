@@ -20,7 +20,7 @@ GEBIT-Stellvertretung hat kein Azure und nutzt nur die öffentlichen UIs.
 | Ressourcengruppen | genau zwei: `gebit-showcase` (vorhanden; Cluster, ACR, Key Vault) und die Node-RG `gebit-showcase-nodes`, die AKS anlegt; Pflicht-Tags `Owner` und `Created Date` (dd.mm.yyyy) über `az aks create --tags`, Werte aus `gebit-showcase` |
 | Region | `germanywestcentral` für alle Ressourcen (RG-Metadaten westeurope); Quota reicht |
 | Cluster | `aks-eurocis`: 1 Node `Standard_D8ps_v6` (arm64), Kubernetes 1.36.5, Free-Tier, kein HA |
-| Netz | AKS-verwaltetes VNet, Azure CNI Overlay mit Cilium, AKS-verwaltete Egress-IP (neu nach jedem Neuaufbau) |
+| Netz | AKS-verwaltetes VNet, Azure CNI Overlay mit Cilium, feste Egress-IP `pip-aks-egress` in der Node-RG (Owner-Entscheidung 02.12.2026: sie steht in GEBITs IP-Allowlist; vorher AKS-verwaltet; Neuaufbau nur mit Umzug, 4.7) |
 | Zugang | Admin-kubeconfig `~/.kube/aks-eurocis.yaml` (600, nie in `~/.kube/config`), Kontext `aks-eurocis-admin`; lokale Accounts an; API-Server aus allen Netzen |
 | Entra | nicht integriert: Für einen Betreiber reicht das Admin-Zertifikat, Entra brächte kubelogin und Bindings ohne Nutzen |
 | Updates, Laufzeit | Auto-Upgrade `none`, Node-OS `None` (keine automatischen Node-Patches, Refresh von Hand, 4.2); kein Wartungsfenster (A7 entfällt); Nachtstopp bis 04.02., ab 05.02. 24/7 |
@@ -407,9 +407,10 @@ Prüfung wie kommentiert; allocatable rund 7,8 CPU und mindestens 28,5 GiB
 (notieren). Die Datei ist ein Dauerschlüssel: nie in git, Cloud-Ordner, Chats,
 Backups; abgeflossen hilft nur `az aks rotate-certs` (rund 30 min Ausfall).
 
-### A5 Ingress-IP mit DNS-Label
+### A5 Ingress-IP mit DNS-Label, feste Egress-IP
 
-Ziel: statische IP mit dem festen Namen (in der Node-RG).
+Ziel: statische Ingress-IP mit dem festen Namen und statische Egress-IP (beide in
+der Node-RG, ohne Rollenzuweisung).
 
 ```bash
 az network public-ip show -g "$AKS_NODE_RG" -n pip-aks-ingress -o none 2>/dev/null ||
@@ -424,6 +425,29 @@ dig +short "$FQDN"                           # = ip, nach 1-2 min
 Prüfung: `fqdn` ist `$FQDN`, Tags geerbt. Kein `--dns-name-scope` (sonst Hash im
 Namen). `az aks delete` löscht die IP mit, das Label ist dann frei: nach einem
 Neuaufbau ohne Pause neu anlegen.
+
+Egress (seit 02.12.2026, Owner): GEBIT schaltet den Zugriff auf seine
+Cluster-Umgebungen per IP-Allowlist frei, deshalb geht der Cluster über eine
+eigene statische IP statt über die AKS-verwaltete hinaus.
+
+```bash
+az network public-ip show -g "$AKS_NODE_RG" -n pip-aks-egress -o none 2>/dev/null ||
+  az network public-ip create -g "$AKS_NODE_RG" -n pip-aks-egress \
+    -l "$AKS_LOC" --sku Standard --allocation-method Static \
+    --version IPv4 --zone 1 2 3 -o none
+az aks update -g "$AKS_RG" -n "$AKS_NAME" -o none --load-balancer-outbound-ips \
+  "$(az network public-ip show -g "$AKS_NODE_RG" -n pip-aks-egress --query id -o tsv)"
+az aks show -g "$AKS_RG" -n "$AKS_NAME" -o tsv \
+  --query "networkProfile.loadBalancerProfile.effectiveOutboundIPs[].id"   # .../pip-aks-egress
+kaks -n default run egress-echo --rm -i --quiet --restart=Never --image="$CURL_IMG" -- \
+  curl -s --max-time 10 https://checkip.amazonaws.com   # = IP von pip-aks-egress
+```
+
+Prüfung: wie kommentiert; das Update dauert rund 4 min, AKS löscht dabei die
+verwaltete IP, laufende ausgehende Verbindungen (LiteLLM-Aufrufe) brechen einmal
+ab. Die Egress-IP nicht mit einer Probe auf `$FQDN` prüfen: Cilium leitet den
+Weg zur eigenen LB-IP im Cluster um, Traefik sieht dann die Pod-IP. Nach einem
+Neuaufbau ohne den Umzug aus 4.7 ist die Adresse neu: GEBIT neu melden.
 
 ### A6 IP-Register, Pull- und LLM-Test
 
@@ -447,7 +471,7 @@ kaks -n default run llm --rm -i --restart=Never --image="$CURL_IMG" -- \
 
 Prüfung: Pull ohne ImagePullBackOff; LLM-Test 401 oder 200 (ohne Key). 000 oder
 Timeout: Der Owner klärt mit dem LiteLLM-Betreiber eine IP-Allowlist und meldet
-die Egress-IP (nach jedem Neuaufbau erneut).
+die Egress-IP (fest seit 02.12.2026, A5).
 
 ### A7 Wartungsfenster (entfällt)
 
@@ -989,7 +1013,8 @@ aks_sam sam task send "${SM[@]}" -f "$GPD/spikes/mm/img/competitor_tag.jpg" \
   Stopp, 60 min vor Bedarf); nicht 18./19.01. Ab 05.02. kein Stopp (der Start
   könnte an Kapazität scheitern); Notfall `AKS_FORCE=1 aks_stop`.
 - Meldet `aks_ips` eine neue Ingress-IP: Alarm, sofort A5 und A9; eine neue
-  Egress-IP zählt nur bei einer LiteLLM-Allowlist. `RequestDisallowedByPolicy`:
+  Egress-IP: Alarm, GEBITs IP-Allowlist greift nicht mehr (A5, GEBIT neu melden).
+  `RequestDisallowedByPolicy`:
   wie in A3.
 
 ### 4.2 Node-Image-Refresh
@@ -1135,10 +1160,24 @@ Neuaufbau (G3-Drill oder Notfall, nie am Messetag):
 1. Zeit notieren, dann
    `tls_backup && az aks delete -g "$AKS_RG" -n "$AKS_NAME" --yes` (löscht nur
    nach geprüftem Backup; nimmt die Node-RG mit VM, PVCs, LB und beiden IPs mit;
-   das Label ist frei).
-2. Ohne Pause A3 bis A6 (gleicher Name, neue Adressen; LiteLLM ggf. neu
-   melden); `aks_ips` (A6) meldet dabei einmal `ACHTUNG` für beide IPs
-   (erwartet, Register übernimmt sie).
+   das Label ist frei). Vorher die feste Egress-IP parken, damit GEBITs
+   Allowlist gilt (der Umzug ist noch nicht getestet: vor dem G3-Drill einmal
+   prüfen; scheitert er, ist die Adresse nach dem Neuaufbau neu):
+
+   ```bash
+   az aks update -g "$AKS_RG" -n "$AKS_NAME" -o none \
+     --load-balancer-managed-outbound-ip-count 1          # IP vom LB lösen
+   az resource move --destination-group "$AKS_RG" \
+     --ids "$(az network public-ip show -g "$AKS_NODE_RG" -n pip-aks-egress --query id -o tsv)"
+   ```
+
+2. Ohne Pause A3 bis A6 (gleicher Name, neue Ingress-Adresse; LiteLLM ggf.
+   neu melden); direkt nach A3 die geparkte IP zurück in die Node-RG
+   (`az resource move --destination-group "$AKS_NODE_RG" --ids "$(az network
+   public-ip show -g "$AKS_RG" -n pip-aks-egress --query id -o tsv)"`), A5
+   hängt sie dann an. `aks_ips` (A6) meldet einmal `ACHTUNG` für die
+   Ingress-IP und, ohne Umzug, für die Egress-IP (erwartet, Register
+   übernimmt sie).
 3. A8 und A9, cert-manager und Issuer aus A10, dann `tls_restore` und
    `certificate.yaml` (keine Neuausstellung), danach `grafana_allow` (A11, nie
    aus Stand- oder 5G-Netz).
@@ -1185,8 +1224,9 @@ lab_guard && (cd "$GPD" && make smoke)       # Lab unverändert READY
 
 Nie `az group delete -n gebit-showcase` (Owner-Entscheidung); Purge ist
 endgültig; den Lab-Key nicht deaktivieren. Danach ist `eurocis-showcase` frei
-belegbar: Links und QR-Codes nicht weiterverwenden. LiteLLM-Allowlist und
-ZeroSSL-Konto aufräumen, lokale Exporte mit Messedaten löschen.
+belegbar: Links und QR-Codes nicht weiterverwenden. GEBIT um Entfernung der
+Egress-IP aus der Allowlist bitten, LiteLLM-Allowlist und ZeroSSL-Konto
+aufräumen, lokale Exporte mit Messedaten löschen.
 
 ## 6. Risiken
 

@@ -141,7 +141,8 @@ Nachtrag 17.11.2026: AKS-Zugang öffentlich ohne WireGuard
 AKS bekommt einen Azure-Namen
 `<p>.germanywestcentral.cloudapp.azure.com` (kurz `<fqdn>`) an genau
 einer öffentlichen Ingress-IP (`pip-aks-ingress`, LB-Regeln nur für 80
-und 443); ausgehend nutzt der Cluster die AKS-verwaltete Egress-IP
+und 443); ausgehend nutzt der Cluster seit 02.12.2026 die feste Egress-IP
+`pip-aks-egress` für GEBITs IP-Allowlist, vorher die AKS-verwaltete
 (Nachtrag 18.11.2026: beide IPs in der Node-Ressourcengruppe, ohne
 Lock und ohne Rollenzuweisung, weil der Owner nur Contributor ist;
 Einzelheiten in `AKS-MIGRATION-PLAN.md`, Abschnitt 0). Eigene Domain,
@@ -2444,7 +2445,7 @@ Stand vom 11.11. wieder; dafür gilt `AKS-MIGRATION-PLAN.md`.
 | SAM-Persistenz | extern (PG Flexible + Azure Blob); `applicationPassword` nach Erstinstallation unveränderlich | [V: RA 2.3], [G0-11a] |
 | Broker | PubSub+ Standard 10.25.0.208 per Helm, `ClusterIP`, kein eigenes LB, SEMP nur per Port-Forward; MQTT vom Stand für Soll S2 (ESP32) hat keinen Weg (kein Tunnel, LB-Regeln nur 80 und 443) [A]; VPNs per Terraform-Modulen aus `event-mesh-deployment`; alle Lab-Standardpasswörter ersetzt | [V: RA 5.3] |
 | OIDC | Keycloak 26 im Cluster unter `/auth` auf `<fqdn>` (`KC_HTTP_RELATIVE_PATH=/auth`, `KC_HOSTNAME=https://<fqdn>/auth`, `KC_HTTP_MANAGEMENT_RELATIVE_PATH=/`, Probes bleiben `/health/*` auf 9000); Issuer `https://<fqdn>/auth/realms/solace-lab`; SAM-Callback `https://<fqdn>/api/v1/auth/callback`; Admin-Skripte nehmen `KEYCLOAK_URL` mit `/auth`; Admin-Konsole nur per Port-Forward (ob `KC_HOSTNAME_ADMIN` nötig ist, klärt P3); gleicher Realm, Identitäten `*@solace.lab` unverändert | [V: RA 1.3]; Pfade: Owner-Entscheidung 17.11.2026 |
-| LiteLLM | ausgehend über die AKS-verwaltete Egress-IP (Adresse erst nach dem Create bekannt, neu bei jedem Neuaufbau); etwa 100 ms zusätzlich pro Aufruf; Lab-Key (Owner-Entscheidung 19.11.2026) nur in der SAM-Modellkonfiguration (O5) | [A: RA 5.2], [G0-11a] |
+| LiteLLM | ausgehend über die feste Egress-IP `pip-aks-egress` (seit 02.12.2026, AKS-MIGRATION-PLAN A5); etwa 100 ms zusätzlich pro Aufruf; Lab-Key (Owner-Entscheidung 19.11.2026) nur in der SAM-Modellkonfiguration (O5) | [A: RA 5.2], [G0-11a] |
 | Stand-Zugang | öffentlich über HTTPS (TCP 443) auf `<fqdn>`, ohne WireGuard; Kabel-Uplink, Rückfall 5G; Kasse und Monitor ohne Login; Rate-Limits je Client-IP (`externalTrafficPolicy: Local`) auf `/api/pos`, `/api/demo/reset`, `/api/events`; drei gRPC-Dienste öffentlich mit Reflection (nach Dienstpfad, siehe gRPC-Zeile); API-Server aus allen Netzen (Admin-kubeconfig); öffentlich ist nur der LoadBalancer-Service von Traefik; Grafana, Prometheus, Broker-SEMP, Keycloak-Admin-Konsole und Traefik-Dashboard nur per Port-Forward | Owner-Entscheidung 17.11.2026 (`AKS-MIGRATION-PLAN.md`), Abnahme AP12 |
 | Monitoring | schlankes kube-prometheus-stack + Loki + Alloy, SAM-Dashboards aus `agent-mesh-deployment` | [V: RA 1.3] |
 
