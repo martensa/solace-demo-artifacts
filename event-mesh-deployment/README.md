@@ -155,6 +155,33 @@ spans are generated. External producers can still push OTLP to
 the collector via `http://host.docker.internal:4318` (HTTP) or
 `:4317` (gRPC).
 
+### Startup Bursts and Log Size
+
+After a lab restart the Solace receivers drain the trace backlog
+of the brokers (about 860,000 spans in 2.5 minutes on 2026-11-30).
+Tempo accepts 15 MB/s (burst 20 MB), so the collector keeps its
+requests small:
+
+- `batch`: at most 2048 spans per request (about 2 MB)
+- `otlp_http/tempo`: 2 parallel senders instead of 10
+- `memory_limiter`: refuses data above 500 MiB. A Solace receiver
+  then keeps its current message unacknowledged and retries it
+  every 10 ms while the rest waits on the broker queue, so nothing
+  is lost; OTLP senders get a retryable error and lose nothing only
+  if they retry. Spans the collector has already accepted are still
+  dropped when the export queue (5000 batches) is full or the
+  retries run past 300 s
+
+The `debug` exporter is configured but in no pipeline. Add it to
+a pipeline only while debugging: it logs one line per batch, and
+when it ran permanently the container log grew to 2.7 GB. The
+collector does not watch its configuration file: run
+`docker restart otel-collector` after adding the exporter and again
+after removing it. The collector's Docker log rotates at 3 x 10 MB (`logging` in
+`docker-compose.yaml`). The rotation is set on this service only:
+a change to solace-1 or solace-2 would make the next
+`docker compose up` recreate those containers.
+
 ### Viewing Traces
 
 Open Grafana at `https://monitoring.solace.lab` (admin /
@@ -238,6 +265,15 @@ Container image versions are defined in `.env.example`:
   `latest` occasionally removes or renames components; 0.149.0
   meets the >= 0.113.0 floor required for brokers 10.10.1+, see
   Broker / Collector Compatibility above)
+
+While the containers `solace-1` and `solace-2` exist (running or
+stopped, for example after a Mac restart), do not run `docker pull`
+or `docker compose pull` for the brokers. A new image behind the tag
+makes `start.sh` recreate both, and neither broker has a volume: both
+keep their state only in their writable layers, so that state would
+be lost. As of 2026-12-03, `latest` is 10.26.0.9280 while the lab
+brokers run 10.25.0.208; a host without a cached image starts
+whatever `latest` is at that time.
 
 ### Terraform Variables
 

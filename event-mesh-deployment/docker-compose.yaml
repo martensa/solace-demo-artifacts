@@ -18,6 +18,15 @@ services:
       - 1.1.1.1      # Fallback, falls k3s nicht laeuft
     volumes:
       - ./config/otel-collector/otel-collector-config.yaml:/etc/otel-collector-config.yaml
+    # Log-Rotation: ohne Limit wuchs das json-Log auf 2,7 GB. Bewusst NUR
+    # hier gesetzt: eine Aenderung an solace-1/-2 wuerde deren Container
+    # beim naechsten "compose up" neu erstellen (beide Broker haben kein
+    # Volume; ihr Zustand liegt im beschreibbaren Layer).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "13133:13133" # health_check extension
       - "4317:4317"   # OTLP gRPC receiver

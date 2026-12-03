@@ -10,7 +10,14 @@ processors:
     limit_mib: 1000
     spike_limit_mib: 500
 
+  # Batches begrenzen: mit den Defaults (8192 Spans, kein Maximum) wurden
+  # beim Abbau eines Trace-Rueckstaus nach dem Lab-Start Pakete von ~7,5 MB
+  # gebaut; Tempo erlaubt 15 MB/s (Burst 20 MB) und antwortete mit
+  # HTTP 429 RATE_LIMITED. 2048 Spans sind ~2 MB pro Request.
   batch:
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+    timeout: 1s
 
 # Backends: der Grafana-Stack im lokalen k3s-Cluster (namespace
 # monitoring, aus solace-lab-infrastructure). Die *.svc.cluster.local
@@ -18,25 +25,31 @@ processors:
 # Upstream-DNS nutzt (siehe docker-compose.yaml) und die Compose-
 # Container in derselben Rancher-Desktop-VM wie k3s laufen.
 exporters:
+  # Nur temporaer zur Fehlersuche in eine Pipeline haengen: "basic"
+  # loggt eine Zeile pro Batch. Dauerhaft aktiv liess das Container-Log
+  # auf 2,7 GB wachsen (8,7 Mio. Zeilen, docker logs --since lieferte
+  # nichts mehr). Konfiguriert, aber in keiner Pipeline = inaktiv.
   debug:
     verbosity: "basic"
 
   # Traces -> Grafana Tempo (OTLP HTTP)
-  otlphttp/tempo:
+  otlp_http/tempo:
     endpoint: http://tempo.monitoring.svc.cluster.local:4318
     retry_on_failure:
       enabled: true
       initial_interval: 5s
       max_interval: 30s
       max_elapsed_time: 300s
+    # 2 parallele Sender x max. 2048 Spans bleiben unter Tempos
+    # Ingestion-Limit; mit 10 Sendern lief der Start-Burst in 429er.
     sending_queue:
       enabled: true
-      num_consumers: 10
+      num_consumers: 2
       queue_size: 5000
 
   # Logs -> Grafana Loki (nativer OTLP-Ingest; Exporter haengt
   # /v1/logs an den Endpoint an; auth_enabled=false, kein Header)
-  otlphttp/loki:
+  otlp_http/loki:
     endpoint: http://loki.monitoring.svc.cluster.local:3100/otlp
     retry_on_failure:
       enabled: true
@@ -114,7 +127,7 @@ service:
     traces:
       receivers: [solace/solace-1, solace/solace-1-sam, solace/solace-2, otlp]
       processors: [memory_limiter, batch]
-      exporters: [otlphttp/tempo, debug]
+      exporters: [otlp_http/tempo]
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, batch]
@@ -122,4 +135,4 @@ service:
     logs:
       receivers: [otlp]
       processors: [memory_limiter, batch]
-      exporters: [otlphttp/loki]
+      exporters: [otlp_http/loki]

@@ -559,9 +559,14 @@ open http://localhost:16686/api/traces?service=topic-compaction-mi
 
 # 3b) Or query Tempo (in-cluster setup) via Grafana
 
-# 4) Inspect the OTEL Collector's debug exporter to confirm receipt
-docker logs otel-collector --tail=20 | \
-  grep -E '"otelcol.signal":"traces"'
+# 4) Inspect the OTEL Collector's debug exporter to confirm receipt.
+#    The debug exporter is configured but in no pipeline (see
+#    event-mesh-deployment/README.md, "Startup Bursts and Log Size"):
+#    add it to the traces exporters only while checking and run
+#    `docker restart otel-collector` (again after removing it).
+#    The collector logs to stderr, hence 2>&1.
+docker logs otel-collector --tail=20 2>&1 | \
+  grep -F '"otelcol.component.id": "debug"'
 # Expected: lines like:
 # info Traces ... "resource spans": 5, "spans": 5
 ```
