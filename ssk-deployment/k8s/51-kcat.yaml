@@ -1,0 +1,67 @@
+# Kafka toolbox pod (owner decisions 3 and O3): the only Kafka CLI path
+# from the Mac besides the Kafbat UI, and the consumer of the smoke test.
+# Image: Alpine kcat built by scripts/build-images.sh (edenhill/kcat is
+# not multi-arch). The pod just sleeps; use it with
+#   kubectl -n ssk-solace-lab exec deploy/kcat -- kcat -b nisshi:9092 -L
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kcat
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: kcat
+    app.kubernetes.io/component: tooling
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kcat
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: ssk-deployment
+        app.kubernetes.io/name: kcat
+        app.kubernetes.io/component: tooling
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kcat
+          image: "${KCAT_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"
+          env:
+            - name: HOME
+              value: /tmp
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              # librdkafka prefetches up to 64 MiB per consumer
+              # (queued.max.messages.kbytes); the request stays small.
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

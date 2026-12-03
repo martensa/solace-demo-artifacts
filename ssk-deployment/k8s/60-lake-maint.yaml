@@ -1,0 +1,137 @@
+# lake-maint: maintenance of the Delta tables in s3://lake that the broker
+# nisshi writes (own image, images/lake-maint, built and pushed by
+# scripts/build-images.sh).
+#
+# Per table in LAKE_TABLES: OPTIMIZE compact (today's UTC partition when
+# partition columns are given, else the whole table), VACUUM (lite, files
+# removed more than VACUUM_RETENTION_HOURS ago), checkpoint, log cleanup.
+# A table that does not exist yet is skipped (status=absent). A commit
+# conflict with the broker's own sweep (the broker nisshi runs Delta
+# compact + Z-order of every lake table every maintenance_interval; this
+# needs nisshi.lake.z_order on every lake topic, else the sweep stops at
+# the first table without it) is logged as status=conflict and is not
+# fatal; the next run retries.
+#
+# Tables: whitespace-separated entries "<table>" or
+# "<table>@<year_col>,<month_col>,<day_col>" in two ConfigMaps:
+#   lake-maint-config       LAKE_TABLES (infrastructure, owned by start.sh;
+#                           only the smoke table; re-applied on every start)
+#   lake-maint-config-demo  LAKE_TABLES_DEMO (optional, owned by
+#                           ssk-mdm-demo for its curated table)
+# The demo never edits lake-maint-config: start.sh would take the field
+# back on the next run.
+#
+# The CronJob never changes table properties: a table-property commit
+# breaks the cached table handle of the broker nisshi until it restarts.
+# "lake-maint set-log-retention" therefore runs only with sts/nisshi
+# scaled to 0 (--nisshi-stopped), which also stops the Solace bridge.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lake-maint-config
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: lake-maint
+    app.kubernetes.io/component: maintenance
+data:
+  LAKE_TABLES: "nisshi.ssk.smoke.lake.v1"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lake-maint
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: lake-maint
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: "${LAKE_MAINT_SCHEDULE}"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: ssk-deployment
+        app.kubernetes.io/name: lake-maint
+        app.kubernetes.io/component: maintenance
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: ssk-deployment
+            app.kubernetes.io/name: lake-maint
+            app.kubernetes.io/component: maintenance
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false   # deltalake-aws reads every env var name
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: lake-maint
+              image: "${LAKE_MAINT_IMAGE}"
+              imagePullPolicy: IfNotPresent
+              args: ["run"]
+              envFrom:
+                - configMapRef:
+                    name: lake-maint-config
+                - configMapRef:
+                    name: lake-maint-config-demo
+                    optional: true
+              env:
+                - name: LAKE_URI
+                  value: "s3://lake"
+                - name: AWS_ENDPOINT_URL
+                  value: "http://rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"
+                - name: AWS_REGION
+                  value: us-east-1
+                - name: AWS_ALLOW_HTTP
+                  value: "true"
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: rustfs-root
+                      key: RUSTFS_ACCESS_KEY
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: rustfs-root
+                      key: RUSTFS_SECRET_KEY
+                - name: VACUUM_RETENTION_HOURS
+                  value: "1"
+                - name: MAX_CONCURRENT_TASKS
+                  value: "1"
+                - name: HOME
+                  value: /tmp
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 192Mi
+                limits:
+                  memory: 1Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi

@@ -1,0 +1,19 @@
+# Namespace for the SSK infrastructure (Nisshi broker nisshi, RustFS,
+# Kafbat UI, kcat, OTel collector, lake-maint). Pod Security "restricted"
+# is enforced, so every pod in this namespace runs non-root with a
+# read-only root filesystem, seccomp RuntimeDefault and all capabilities
+# dropped.
+#
+# The namespace is kept by a plain ./stop.sh (Secrets and the RustFS PVC
+# live here); only ./stop.sh --purge deletes it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: ssk-solace-lab
+    app.kubernetes.io/component: platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

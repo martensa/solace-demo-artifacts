@@ -1,0 +1,12 @@
+# lake-maint runtime dependencies, pinned with hashes (pip --require-hashes).
+# Wheels only (--only-binary=:all:), linux/arm64 (manylinux aarch64) for
+# CPython 3.13 on glibc (python:3.13-slim). Hashes from PyPI, 2026-12-02.
+# deltalake 1.6.6, not 1.7.0: older than two weeks and not the new core.
+deltalake==1.6.6 \
+    --hash=sha256:25edf9373e6dd21f5db4792b1176a7b3e1780d2072e52e8d1433ba8f5e356c30
+arro3-core==0.8.3 \
+    --hash=sha256:7ed8881980180b03d10dc178589a1978f3a50f734755afa25197376767319dc5
+deprecated==1.3.1 \
+    --hash=sha256:597bfef186b6f60181535a29fbe44865ce137a5079f295b479886c82729d5f3f
+wrapt==2.5.2 \
+    --hash=sha256:e1af6136ac5bcfab17190a70b25d8437eb8d8f9ca2b821a0655d39275a8cb7e7

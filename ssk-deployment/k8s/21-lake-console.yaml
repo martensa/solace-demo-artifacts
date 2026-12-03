@@ -1,0 +1,76 @@
+# RustFS console behind the lab ingress (owner decision 3):
+#   https://lake.solace.lab/rustfs/console/
+# It shows the bucket lake (Delta tables of the broker nisshi).
+# Login with the RustFS root keys (RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY in
+# .env). The Ingress targets the console port 9001, but in RustFS 1.0.7 the
+# console listener is a second listener of the same full server: it also
+# serves the S3 API and the admin API, and the console SPA calls both on
+# its own origin. So https://lake.solace.lab exposes S3 and admin, guarded
+# only by the RustFS root keys, on Mac port 443 (Rancher Desktop forwards
+# it on all interfaces) -- a known lab trade-off. Do not path-restrict the
+# Ingress (it would break the console); a non-root RustFS user for the
+# console is a later hardening step. DuckDB and other S3 clients on the
+# Mac use the port-forward to 127.0.0.1:19000 (plain HTTP, no ingress).
+#
+# TLS follows the lab pattern (Kyverno cert-* policies): explicit
+# Certificate from ClusterIssuer solace-lab-ca-issuer, ECDSA 256 with
+# rotationPolicy Always, dnsNames only, duration <= 2400h. The Ingress has
+# no issuer annotation because the Certificate owns the Secret.
+# WebSocket upgrade (needed by the console) is on by default in
+# ingress-nginx.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: lake-console
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: lake-console
+    app.kubernetes.io/component: storage
+spec:
+  secretName: lake-console-tls
+  dnsNames:
+    - lake.solace.lab
+  duration: 2160h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: solace-lab-ca-issuer
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lake-console
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: lake-console
+    app.kubernetes.io/component: storage
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/backend-protocol: HTTP
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - lake.solace.lab
+      secretName: lake-console-tls
+  rules:
+    - host: lake.solace.lab
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: rustfs-svc
+                port:
+                  name: console

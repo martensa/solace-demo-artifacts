@@ -1,0 +1,89 @@
+# RustFS chart 1.0.7 for ssk-deployment (release "rustfs", namespace
+# ssk-solace-lab). Images are passed by start.sh from defaults.env
+# (--set-string image.rustfs.* / image.initImage.*), the root keys come
+# from the existing Secret rustfs-root (keys RUSTFS_ACCESS_KEY,
+# RUSTFS_SECRET_KEY). No image tags and no secrets in this file.
+#
+# Renders: ServiceAccount rustfs, ConfigMap rustfs-config, PVC rustfs-data
+# (annotation helm.sh/resource-policy: keep, so helm uninstall keeps the
+# data), Service rustfs-svc (S3 9000, console 9001), Deployment rustfs.
+# Bucket lake (the Delta tables of the broker nisshi; its Kafka log is in
+# PostgreSQL): k8s/20-rustfs-buckets-job.yaml. Console Ingress with lab
+# TLS: k8s/21-lake-console.yaml (the chart Ingress is off).
+mode:
+  standalone:
+    enabled: true
+    strategy:
+      type: Recreate          # RWO local-path volume, single writer
+  distributed:
+    enabled: false
+replicaCount: 1
+
+secret:
+  existingSecret: rustfs-root
+
+config:
+  rustfs:
+    region: us-east-1         # one region everywhere (rc env aliases sign us-east-1)
+    obs_log_directory: ""     # logs to stdout only, no logs PVC
+    log_level: info
+
+ingress:
+  enabled: false              # own TLS Ingress in k8s/21-lake-console.yaml
+
+storageclass:
+  name: local-path
+  dataStorageSize: 20Gi
+
+commonLabels:
+  app.kubernetes.io/part-of: ssk-deployment
+  app.kubernetes.io/component: storage
+podLabels:
+  app.kubernetes.io/part-of: ssk-deployment
+  app.kubernetes.io/component: storage
+
+# Pod Security "restricted": numeric non-root UID (image USER rustfs =
+# 10001 is a name), seccomp RuntimeDefault on pod and containers (the
+# chart default has none). containerSecurityContext also applies to the
+# busybox init container.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+serviceAccount:
+  automount: false            # RustFS does not talk to the Kubernetes API
+
+# Scratch space for the read-only root filesystem (same as every SSK pod).
+extraVolumes:
+  - name: tmp
+    emptyDir:
+      sizeLimit: 256Mi
+extraVolumeMounts:
+  - name: tmp
+    mountPath: /tmp
+
+service:
+  type: ClusterIP             # never LoadBalancer: host port 9000 is solace-1 REST
+
+affinity:
+  podAntiAffinity:
+    enabled: false            # single node, single replica
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi

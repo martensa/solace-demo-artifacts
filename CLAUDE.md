@@ -4,8 +4,10 @@
 
 This repository contains deployment artifacts for a comprehensive
 Solace demo environment. It includes a two-broker Solace Event
-Mesh with distributed tracing and Event Portal integration, and a
-Solace Agent Mesh deployment on Kubernetes.
+Mesh with distributed tracing and Event Portal integration, a
+Solace Agent Mesh deployment on Kubernetes, and SSK: a Nisshi
+Kafka-API broker on Kubernetes, bridged to solace-1
+(`ssk-deployment/`).
 
 The Agent Mesh split: `agent-mesh-deployment/` is pure SAM
 INFRASTRUCTURE (platform, RBAC, models, developer-mcp
@@ -15,19 +17,21 @@ live in their own top-level directories (`sam-retail-ops-demo/`,
 overlay + eval + dashboard + data stores) and layered on the
 infrastructure via idempotent `install.sh` / `uninstall.sh`.
 
-The Agent Mesh deployment depends on cluster infrastructure from
-the companion repository
+The Agent Mesh and SSK deployments depend on cluster infrastructure
+from the companion repository
 [`solace-lab-infrastructure`](https://github.com/martensa/solace-lab-infrastructure)
 (NGINX Ingress, cert-manager/PKI, private registry, Keycloak,
-Kyverno policies). The Event Mesh deployment is standalone and
-has no infrastructure dependency.
+Kyverno policies; SSK needs no Keycloak). The Event Mesh deployment
+is standalone and has no infrastructure dependency.
 
 ## Tech Stack
 
 - Docker Compose for container orchestration (event-mesh)
 - Terraform with the `solaceproducts/solacebroker` provider
-  for broker configuration (event-mesh)
-- Helm for Kubernetes deployments (agent-mesh)
+  for broker configuration (event-mesh, ssk)
+- Helm for Kubernetes deployments (agent-mesh; ssk only for
+  the RustFS chart, its own manifests go through
+  `kubectl apply`)
 - OpenTelemetry Collector with Solace receiver plugin for
   distributed tracing
 - Jaeger for trace visualization
@@ -35,6 +39,8 @@ has no infrastructure dependency.
   integration
 - Solace Agent Mesh (SAM) with Keycloak OIDC and LLM
   service integration
+- Nisshi (Solace's open-source Kafka-API broker) on PostgreSQL
+  with a Delta lake on RustFS (ssk)
 
 ## Start and Stop
 
@@ -71,7 +77,21 @@ SAM v2 (Go stack): the chart and images come from the offline
 delivery package; `.env` points at the local copies
 (`SAM_CHART_PATH`, image tarballs, `SAM_CLI_PATH`).
 
-## Terraform Conventions
+### SSK (requires Event Mesh running)
+
+```bash
+cd ssk-deployment
+docker login registry.solace.lab   # once (start.sh pushes images)
+./start.sh    # broker nisshi, Solace objects in VPN default, smoke
+              # test; adds the /etc/hosts line with sudo (terminal)
+./status.sh   # read-only status (exit 0 = core healthy)
+./stop.sh     # teardown, keeps the data (--purge removes it too)
+```
+
+Details: `ssk-deployment/README.md`; owner decisions, topic
+contract and pitfalls: `ssk-deployment/CLAUDE.md`.
+
+## Terraform Conventions (event-mesh-deployment)
 
 - Two aliased providers (`solacebroker.solace_1` and
   `solacebroker.solace_2`) are defined in `provider.tf`.
@@ -107,6 +127,10 @@ delivery package; `.env` points at the local copies
   secret, LLM API key) live in `.env` (gitignored) and are
   injected at deploy time. Never add real production
   credentials to `local-k8s-values.yaml`.
+- SSK: generated secrets (RustFS keys, Postgres and smoke
+  passwords) live in `ssk-deployment/.env` (gitignored, written by
+  `start.sh`); the smoke password is also in the gitignored
+  Terraform state and `state-archive/`.
 
 ## Subprojects with their own CLAUDE.md
 
@@ -117,6 +141,10 @@ inside one of these subdirs, prefer the per-project guide:
 - `event-portal/om-connector/CLAUDE.md` — Solace Event Portal to
   OpenMetadata ingestion connector + bridge. Status grid, wave plan,
   and pickup checklist for cross-session continuation.
+- `ssk-deployment/CLAUDE.md` -- SSK infrastructure: one Nisshi broker
+  (Kafka API; PostgreSQL engine plus Delta lake on RustFS) at the
+  event mesh. Owner decisions, fixed names, topic contract, known
+  facts and the Gate 0 status.
 
 ## Writing Documentation
 

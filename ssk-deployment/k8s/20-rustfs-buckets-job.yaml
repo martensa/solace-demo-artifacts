@@ -1,0 +1,86 @@
+# Creates the RustFS bucket "lake" idempotently: the Delta tables that the
+# broker nisshi writes (s3://lake/nisshi.<topic>). The Kafka log is in
+# PostgreSQL (10-lab-postgres.yaml), so there is no log bucket. Other
+# buckets are never touched here; ./stop.sh --purge removes every bucket
+# with the PVC.
+#
+# Uses the RustFS image itself, which ships the RustFS CLI "rc". No config
+# file is written: the alias "lab" comes from the env var RC_HOST_lab
+# (Kubernetes expands $(AK)/$(SK) from the env vars defined above it; the
+# keys are hex, so no URL encoding is needed). rc env aliases always sign
+# with region us-east-1, which matches the RustFS region.
+#
+# Jobs are immutable: start.sh deletes this Job before every apply and
+# waits for condition=complete (timeout 180 s).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rustfs-buckets
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: rustfs-buckets
+    app.kubernetes.io/component: storage
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: ssk-deployment
+        app.kubernetes.io/name: rustfs-buckets
+        app.kubernetes.io/component: storage
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001        # image USER "rustfs" is a name; kubelet needs a number
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: buckets
+          image: "${RUSTFS_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - rc mb lab/lake --ignore-existing && rc ls lab
+          env:
+            - name: AK
+              valueFrom:
+                secretKeyRef:
+                  name: rustfs-root
+                  key: RUSTFS_ACCESS_KEY
+            - name: SK
+              valueFrom:
+                secretKeyRef:
+                  name: rustfs-root
+                  key: RUSTFS_SECRET_KEY
+            - name: RC_HOST_lab
+              value: "http://$(AK):$(SK)@rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"
+            - name: RC_CONFIG_DIR
+              value: /tmp/rc
+            - name: HOME
+              value: /tmp
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

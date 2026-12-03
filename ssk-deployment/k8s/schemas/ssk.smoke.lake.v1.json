@@ -1,0 +1,15 @@
+{
+  "title": "SskSmokeLake",
+  "type": "object",
+  "properties": {
+    "key": {"type": "string"},
+    "value": {
+      "type": "object",
+      "properties": {
+        "run_id": {"type": "string"},
+        "sent_at": {"type": "string"}
+      },
+      "required": ["run_id", "sent_at"]
+    }
+  }
+}
