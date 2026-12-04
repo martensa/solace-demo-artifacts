@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2329 # the steps and checks run by name through isolated
 set -euo pipefail
 
 # =============================================================

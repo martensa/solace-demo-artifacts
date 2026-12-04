@@ -1,0 +1,162 @@
+# Static checks of ssk-deployment/: markdownlint, bash -n, shellcheck,
+# terraform validate and jq, one job each. Pinned: the actions by commit,
+# shellcheck and Terraform by version and sha256, markdownlint-cli by
+# version (npm resolves its dependencies); Node 26 and jq come with the
+# runner image. Read-only: no secrets, no lab. The same checks by hand:
+# ssk-deployment/README.md "Static Checks". The rest of the repository is
+# not covered (it is not lint-clean).
+name: ssk-deployment
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "ssk-deployment/**"
+      - ".github/workflows/ssk-deployment.yml"
+      - ".markdownlint.json"
+      - ".markdownlintignore"
+  pull_request:
+    paths:
+      - "ssk-deployment/**"
+      - ".github/workflows/ssk-deployment.yml"
+      - ".markdownlint.json"
+      - ".markdownlintignore"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  markdownlint:
+    name: markdownlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      # From the repository root: the root .markdownlint.json and
+      # .markdownlintignore apply. (No mapfile anywhere: every step also
+      # runs on the macOS bash 3.2.)
+      - name: markdownlint-cli 0.50.1
+        run: |
+          files=()
+          while IFS= read -r -d '' f; do files+=("$f"); done \
+            < <(git ls-files -z 'ssk-deployment/*.md')
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no Markdown files"; exit 1; }
+          npx --yes markdownlint-cli@0.50.1 "${files[@]}"
+
+  bash-n:
+    name: bash -n (/bin/bash 3.2)
+    # The scripts run on the macOS /bin/bash 3.2; every macOS ships 3.2.57
+    # there, and the step fails if that ever changes.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bash -n
+        run: |
+          v="$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"')"
+          [ "$v" = 3.2 ] || { echo "::error::/bin/bash is $v, not 3.2"; exit 1; }
+          n=0 rc=0
+          while IFS= read -r -d '' f; do
+            n=$((n + 1))
+            /bin/bash -n "$f" || { echo "::error file=$f::bash -n failed"; rc=1; }
+          done < <(git ls-files -z 'ssk-deployment/*.sh' ssk-deployment/defaults.env)
+          [ "$n" -gt 0 ] || { echo "::error::no scripts"; exit 1; }
+          echo "/bin/bash $v: $n files"
+          exit "$rc"
+
+  shellcheck:
+    name: shellcheck 0.12.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SHELLCHECK_VERSION: v0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck (sha256 checked)
+        run: |
+          t="shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$t" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/$t"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$t" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$t" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >>"$GITHUB_PATH"
+      # Settings: ssk-deployment/.shellcheckrc (shellcheck looks for it in
+      # each script's directory and its parents).
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          files=()
+          while IFS= read -r -d '' f; do files+=("$f"); done \
+            < <(git ls-files -z 'ssk-deployment/*.sh' ssk-deployment/defaults.env)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no scripts"; exit 1; }
+          shellcheck "${files[@]}"
+
+  terraform:
+    name: terraform validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The Terraform of the lab Mac: bump both together.
+    env:
+      TERRAFORM_VERSION: 1.14.8
+      TERRAFORM_SHA256: 56a5d12f47cbc1c6bedb8f5426ae7d5df984d1929572c24b56f4c82e9f9bf709
+      TF_IN_AUTOMATION: "1"
+      CHECKPOINT_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Terraform (sha256 checked)
+        run: |
+          z="terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$z" \
+            "https://releases.hashicorp.com/terraform/$TERRAFORM_VERSION/$z"
+          echo "$TERRAFORM_SHA256  $RUNNER_TEMP/$z" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/terraform"
+          unzip -q "$RUNNER_TEMP/$z" -d "$RUNNER_TEMP/terraform"
+          echo "$RUNNER_TEMP/terraform" >>"$GITHUB_PATH"
+      - name: terraform fmt, init, validate
+        working-directory: ssk-deployment/terraform
+        run: |
+          terraform version
+          terraform fmt -check -recursive -diff
+          terraform init -backend=false -input=false
+          terraform validate
+
+  jq:
+    name: jq
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: jq empty on every JSON file
+        run: |
+          jq --version
+          n=0 rc=0
+          while IFS= read -r -d '' f; do
+            n=$((n + 1))
+            jq empty "$f" || { echo "::error file=$f::not valid JSON"; rc=1; }
+          done < <(git ls-files -z 'ssk-deployment/*.json')
+          [ "$n" -gt 0 ] || { echo "::error::no JSON files"; exit 1; }
+          echo "$n files"
+          exit "$rc"

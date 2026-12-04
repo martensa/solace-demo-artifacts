@@ -1,0 +1,9 @@
+# shellcheck settings of ssk-deployment, for local runs and the CI
+# (.github/workflows/ssk-deployment.yml). Follow the sourced files: a
+# source= directive is tried against each source-path, and SCRIPTDIR is
+# the directory of the checked script, also inside scripts/lib.sh. So the
+# ../defaults.env of lib.sh needs SCRIPTDIR/scripts when start.sh or
+# stop.sh is checked; the scripts in scripts/ find it through SCRIPTDIR.
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/scripts

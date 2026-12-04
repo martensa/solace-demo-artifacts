@@ -355,6 +355,7 @@ check_lake() {
     R_LAKE="FAIL|envsubst of k8s/smoke/lake-check-job.yaml failed"
     return 1
   fi
+  # shellcheck disable=SC2016 # a literal ${: a variable envsubst left
   if grep -q '\${' "$WORK/lake-check-job.yaml"; then
     R_LAKE="FAIL|leftover \${ in k8s/smoke/lake-check-job.yaml after envsubst"
     return 1

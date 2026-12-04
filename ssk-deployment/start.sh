@@ -108,8 +108,8 @@ built_tag() {
     "$REGISTRY/ssk/$name:"?*@sha256:*) ;;
     *) die "build-images.sh wrote no image reference for $name (got '${ref:-nothing}')." ;;
   esac
-  printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' &&
-    printf '%s' "${ref##*@sha256:}" | grep -Eq '^[0-9a-f]{64}$' ||
+  { grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' <<<"$tag" &&
+    grep -Eq '^[0-9a-f]{64}$' <<<"${ref##*@sha256:}"; } ||
     die "build-images.sh wrote an invalid image reference for $name: $ref"
   printf '%s\n' "$tag"
 }
@@ -164,7 +164,7 @@ step_postgres() {
   ensure_pg_secret
   pg_ensure
   SSK_PG_SHA="$(secret_sha ssk-pg)" || die "cannot read Secret ssk-pg to hash it."
-  printf '%s' "$SSK_PG_SHA" | grep -Eq '^[0-9a-f]{16}$' ||
+  grep -Eq '^[0-9a-f]{16}$' <<<"$SSK_PG_SHA" ||
     die "the hash of Secret ssk-pg is not 16 hex characters."
   render_all
 }
@@ -312,7 +312,7 @@ prev_build_capture() {
     rev="$RUN_REV"
   fi
   if [ -n "$img" ] && [ "$img" != "$SSK_IMAGE" ] && is_mirror_ref "$img" &&
-    printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+    grep -Eq '^[0-9a-f]{40}$' <<<"$rev"; then
     PREV_IMAGE="$img"
     PREV_REV="$rev"
   fi

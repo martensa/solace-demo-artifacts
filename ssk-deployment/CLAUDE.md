@@ -121,6 +121,14 @@ blanket rename breaks the broker, the topic configs and the dashboard:
 - macOS bash 3.2: `#!/bin/bash`, `set -euo pipefail`, no `declare -A` or
   `mapfile`, empty arrays as `${a[@]+"${a[@]}"}`, BSD `sed -i ''`,
   `shasum -a 256`. Every script sources `scripts/lib.sh`.
+- shellcheck stays clean (CI, README "Static Checks"; settings in
+  `.shellcheckrc`). An exception is `# shellcheck disable=SCnnnn # why` on the
+  line before the code; file-wide on the line after the shebang (`stop.sh`,
+  `scripts/lib.sh`; in `defaults.env` before the first setting). One value
+  is tested with `grep -Eq RE <<<"$v"`, never `printf ... | grep -q`: when
+  `grep -q` stops early, the writer can die of SIGPIPE and fail the pipe
+  under pipefail (SC2337). grep tests each line; a value that may hold a
+  newline needs `[[ $v =~ $RE ]]` (RE in a variable, as in `smoke.sh`).
 - errexit does not reach into a function called from `if`, `&&` or `||`,
   and the status of a command substitution is lost in a `for` list and in
   `local x="$(cmd)"`: assign first (`x="$(cmd)" || ...`), then loop.
@@ -328,22 +336,17 @@ blanket rename breaks the broker, the topic configs and the dashboard:
 ## Verification Checklist
 
 Static checks, from the repository root (they change nothing in the lab):
+the five of README "Static Checks" (the CI runs them when a push to
+`master` or a pull request touches this folder; a push to another branch
+alone starts no run; `gh run list --workflow ssk-deployment.yml -L 1`
+shows the last run), then:
 
 ```bash
-npx --yes markdownlint-cli ssk-deployment/README.md \
-  ssk-deployment/CLAUDE.md
-for f in ssk-deployment/*.sh ssk-deployment/scripts/*.sh; do
-  bash -n "$f"; done
 # ast, not py_compile (that would write __pycache__ into the image dir)
 python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' \
   ssk-deployment/images/lake-maint/lake_maint.py
 # every python3 call is isolated (prints nothing)
 grep -rnE 'python3 (-c|-)( |$)' ssk-deployment
-jq empty ssk-deployment/k8s/dashboards/ssk.json
-terraform fmt -check ssk-deployment/terraform
-d="$(mktemp -d)"; cp ssk-deployment/terraform/*.tf "$d"
-terraform -chdir="$d" init -backend=false -input=false >/dev/null &&
-  terraform -chdir="$d" validate; rm -rf "$d"
 # the product name in lowercase only in upstream identifiers; prints
 # nothing (the brackets and the nisshi-io/ filters skip these lines)
 grep -rn --exclude-dir=.terraform --exclude='*.tfstate*' 'n[i]sshi' \

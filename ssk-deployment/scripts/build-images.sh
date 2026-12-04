@@ -107,7 +107,7 @@ build_push() {   # build_push NAME VERSION BUILDARG=VALUE... -> REF (repo:tag@di
     digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$repo:$tag" |
       grep "^$repo@" | head -1 | cut -d@ -f2 || true)"
   fi
-  printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' ||
+  grep -Eq '^sha256:[0-9a-f]{64}$' <<<"$digest" ||
     die "no registry digest for $repo:$tag after the push."
   REF="$repo:$tag@$digest"
   info "$name: pushed $repo:$tag@${digest:0:19}..."

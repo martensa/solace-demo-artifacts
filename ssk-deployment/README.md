@@ -425,6 +425,41 @@ Most messages name their fix; after it, re-run the script.
   same Delta tables and PostgreSQL data.
 - Docker always with `DOCKER_HOST=unix://$HOME/.rd/docker.sock`.
 
+## Static Checks
+
+The GitHub Actions workflow `.github/workflows/ssk-deployment.yml` checks
+this folder whenever a push to `master` or a pull request changes it, the
+workflow or the root markdownlint settings, and on demand (Run workflow).
+It needs no secrets and touches no lab. One job per check; pinned are the
+actions (by commit), shellcheck and Terraform (by version and sha256) and
+markdownlint-cli (by version); Node 26 and jq come with the runner image:
+
+- markdownlint: markdownlint-cli 0.50.1 with the root
+  `.markdownlint.json`, on every `*.md`.
+- bash -n: the `/bin/bash` 3.2 of a macOS runner (the shell the scripts
+  run on), on every `*.sh` and `defaults.env`.
+- shellcheck: 0.12.0 on the same files, with the settings in
+  `.shellcheckrc` (it follows `scripts/lib.sh` and `defaults.env`, so a
+  misspelled setting name is found).
+- terraform: 1.14.8 (the version of the lab Mac, bump both together):
+  `fmt -check`, `init -backend=false`, `validate`.
+- jq: `jq empty` on every `*.json`.
+
+By hand, from the repository root (`validate` runs in a copy, so the lab
+state stays untouched):
+
+```bash
+npx --yes markdownlint-cli@0.50.1 $(git ls-files 'ssk-deployment/*.md')
+for f in $(git ls-files 'ssk-deployment/*.sh') ssk-deployment/defaults.env
+do /bin/bash -n "$f"; done
+shellcheck $(git ls-files 'ssk-deployment/*.sh') ssk-deployment/defaults.env
+terraform fmt -check -recursive ssk-deployment/terraform
+d="$(mktemp -d)"; cp ssk-deployment/terraform/*.tf "$d"
+terraform -chdir="$d" init -backend=false -input=false >/dev/null &&
+  terraform -chdir="$d" validate; rm -rf "$d"
+for f in $(git ls-files 'ssk-deployment/*.json'); do jq empty "$f"; done
+```
+
 ## Directory Structure
 
 ```text
@@ -432,6 +467,7 @@ ssk-deployment/
   start.sh                  deploy everything (idempotent), smoke test
   stop.sh                   remove everything start.sh created
   defaults.env              versions and tunables (tracked, no secrets)
+  .shellcheckrc             shellcheck settings (local runs and the CI)
   CLAUDE.md                 rules for changing the code
   scripts/lib.sh            shared helpers, preflight, image copy
   scripts/build-images.sh   build and push lake-maint and kcat

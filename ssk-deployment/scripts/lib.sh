@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2034 # a library: its callers and the envsubst templates use what it sets
 # =============================================================
 # lib.sh -- shared helpers of the ssk-deployment scripts (start.sh,
 # stop.sh, scripts/build-images.sh, scripts/smoke.sh). Source it; the
@@ -185,10 +186,10 @@ need_cmd() {
   local c f
   for c in "$@"; do
     case "$c" in
-      envsubst) f=gettext ;;
-      terraform) f=hashicorp/tap/terraform ;;
-      shasum) f=perl ;;
-      timeout) f=coreutils ;;
+      envsubst) f="gettext" ;;
+      terraform) f="hashicorp/tap/terraform" ;;
+      shasum) f="perl" ;;
+      timeout) f="coreutils" ;;
       *) f="$c" ;;
     esac
     command -v "$c" >/dev/null 2>&1 || die "$c not found in PATH (brew install $f)."
@@ -324,7 +325,7 @@ validate_tunables() {
   local n u secs b
   # The broker refuses to start on a maintenance interval without a unit,
   # of zero or above 365 days, and on a pool size outside 2..262143.
-  printf '%s' "$SSK_MAINTENANCE_INTERVAL" | grep -Eq '^[1-9][0-9]{0,8}(s|m|h|d)$' ||
+  grep -Eq '^[1-9][0-9]{0,8}(s|m|h|d)$' <<<"$SSK_MAINTENANCE_INTERVAL" ||
     die "SSK_MAINTENANCE_INTERVAL must look like 30m or 1h (non-zero, at most 365d)."
   n="${SSK_MAINTENANCE_INTERVAL%?}"
   u="${SSK_MAINTENANCE_INTERVAL#"$n"}"
@@ -336,13 +337,13 @@ validate_tunables() {
   esac
   [ "$secs" -le $((365 * 86400)) ] ||
     die "SSK_MAINTENANCE_INTERVAL must be at most 365d (the broker refuses to start above)."
-  printf '%s' "$SSK_POOL_MAX_SIZE" | grep -Eq '^[1-9][0-9]{0,5}$' &&
+  grep -Eq '^[1-9][0-9]{0,5}$' <<<"$SSK_POOL_MAX_SIZE" &&
     [ "$SSK_POOL_MAX_SIZE" -ge 2 ] && [ "$SSK_POOL_MAX_SIZE" -le 262143 ] ||
     die "SSK_POOL_MAX_SIZE must be an integer from 2 to 262143 (the broker's range)."
   # Decoded produce budget (env PRODUCE_DECODED_BYTES): the broker takes
   # any positive value; its own default is above the pod memory limit.
   b="$SSK_PRODUCE_DECODED_BYTES"
-  printf '%s' "$b" | grep -Eq '^[1-9][0-9]{0,9}$' &&
+  grep -Eq '^[1-9][0-9]{0,9}$' <<<"$b" &&
     [ "$b" -ge 16777216 ] && [ "$b" -le 4294967296 ] ||
     die "SSK_PRODUCE_DECODED_BYTES must be an integer from 16777216 (16 MiB) to 4294967296 (4 GiB)."
   [ "$b" -le 805306368 ] ||
@@ -785,7 +786,7 @@ is_mirror_ref() {   # is_mirror_ref REF -> 0 for <SSK_MIRROR_REPO>@sha256:<64 he
     "$SSK_MIRROR_REPO@sha256:"*) ;;
     *) return 1 ;;
   esac
-  printf '%s' "${1#"$SSK_MIRROR_REPO@sha256:"}" | grep -Eq '^[0-9a-f]{64}$'
+  grep -Eq '^[0-9a-f]{64}$' <<<"${1#"$SSK_MIRROR_REPO@sha256:"}"
 }
 
 # 16 hex of the sha256 over the schema files (name and content, sorted):
@@ -817,7 +818,7 @@ render_all() {
   done
   is_mirror_ref "$SSK_IMAGE" ||
     die "render: SSK_IMAGE must be $SSK_MIRROR_REPO@sha256:<64 hex> (got $SSK_IMAGE)."
-  printf '%s' "$SSK_REVISION" | grep -Eq '^[0-9a-f]{40}$' ||
+  grep -Eq '^[0-9a-f]{40}$' <<<"$SSK_REVISION" ||
     die "render: SSK_REVISION must be a full commit id (40 lowercase hex characters)."
   rm -rf "$WORK/k8s"
   mkdir -m 700 "$WORK/k8s"
@@ -827,6 +828,7 @@ render_all() {
       render_one "$src" "$WORK/k8s/$(basename "$src")" "$RENDER_VARS" || exit 1
     done
   ) || die "render: envsubst failed."
+  # shellcheck disable=SC2016 # a literal ${: a variable envsubst left
   bad="$(grep -l '\${' "$WORK"/k8s/*.yaml 2>/dev/null || true)"
   [ -z "$bad" ] || die "render: leftover \${ in $(echo "$bad" | xargs -n1 basename | tr '\n' ' ')"
 }
@@ -981,7 +983,7 @@ _running_ssk_image() {
   [ -n "$js" ] || return 1
   RUN_IMAGE="$(jq -r '.spec.template.spec.containers[]? | select(.name == "ssk") | .image' <<<"$js")"
   RUN_REV="$(jq -r '.spec.template.metadata.annotations["ssk.solace.lab/revision"] // empty' <<<"$js")"
-  is_mirror_ref "$RUN_IMAGE" && printf '%s' "$RUN_REV" | grep -Eq '^[0-9a-f]{40}$'
+  is_mirror_ref "$RUN_IMAGE" && grep -Eq '^[0-9a-f]{40}$' <<<"$RUN_REV"
 }
 
 # The broker image: the latest published Nisshi main build (ghcr tag
