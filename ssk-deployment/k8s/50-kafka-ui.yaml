@@ -1,19 +1,18 @@
-# Kafbat UI (owner decision 8 as amended 2026-12-02): always on, one Kafka
-# cluster (nisshi, cluster mdm: bridge and lake topics), read-only,
+# Kafbat UI: always on, one Kafka cluster (ssk), read-only,
 # https://kafka.solace.lab.
 #
-# - No login (owner decision O1 as changed 2026-12-02: AUTH_TYPE DISABLED,
-#   no Secret). Read-only keeps the UI from changing the cluster, but
-#   anyone who reaches the ingress can browse topics and read messages:
-#   Rancher Desktop forwards 443 on all Mac interfaces.
+# - No login (AUTH_TYPE DISABLED, no Secret). Read-only keeps the UI from
+#   changing the cluster, but anyone who reaches the ingress can browse
+#   topics and read messages: Rancher Desktop forwards 443 on all Mac
+#   interfaces (a known lab trade-off).
 # - No GitHub release calls, no dynamic config (nothing written to disk
 #   except JVM/Netty temp files in /tmp).
 # - Expected gaps with Nisshi: topic sizes missing (no DescribeLogDirs),
 #   broker version "Unknown", ACL tab off.
 # - Image USER kafkaui is a name (UID 100, GID 101); kubelet needs the
-#   numbers for runAsNonRoot. If the JVM needs a writable root filesystem
-#   after all (spike G0-13), the documented fallback is
-#   readOnlyRootFilesystem: false (PSA restricted does not require it).
+#   numbers for runAsNonRoot. Should the JVM ever need a writable root
+#   filesystem, the fallback is readOnlyRootFilesystem: false (Pod
+#   Security restricted does not require it).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,9 +53,9 @@ spec:
               protocol: TCP
           env:
             - name: KAFKA_CLUSTERS_0_NAME
-              value: nisshi
+              value: ssk
             - name: KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS
-              value: "nisshi.ssk-solace-lab.svc.cluster.local:9092"
+              value: "ssk.ssk-solace-lab.svc.cluster.local:9092"
             - name: KAFKA_CLUSTERS_0_READONLY
               value: "true"
             - name: DYNAMIC_CONFIG_ENABLED
@@ -65,7 +64,7 @@ spec:
               value: "false"
             - name: LOGGING_LEVEL_IO_KAFBAT_UI
               value: info
-            - name: AUTH_TYPE           # owner decision O1: no login
+            - name: AUTH_TYPE           # no login (read-only UI)
               value: DISABLED
             - name: JAVA_OPTS
               value: "-XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError -Djava.io.tmpdir=/tmp"

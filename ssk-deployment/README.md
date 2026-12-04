@@ -2,849 +2,457 @@
 
 One-click infrastructure for SSK: Nisshi, Solace's open-source broker
 with the Apache Kafka API, connected to the Solace event mesh of
-`event-mesh-deployment`. This folder holds step 1, the
-infrastructure only. The demo (data, cockpit, talk track) lives in
-`ssk-mdm-demo/` later and is layered on top with its own Terraform
-root and state.
-
-Everything runs in the local Rancher Desktop lab: one Nisshi broker
-that carries both the Solace bridge and the Delta lake, an S3 store
-(RustFS), the Kafbat UI, an OTel collector and a Delta Lake
-maintenance job in the Kubernetes namespace `ssk-solace-lab`, plus a
-few objects in VPN `default` on solace-1.
+`event-mesh-deployment` through its own Message VPN `ssk` on solace-2.
+This folder holds the infrastructure only: `./start.sh` deploys it on
+top of the [prerequisites](#prerequisites), and `./stop.sh` removes
+everything that `start.sh` created, data included.
 
 ## Architecture Overview
 
 ```text
- Mac browser:  https://kafka.solace.lab        https://lake.solace.lab
-                        |                               |
-               ingress-nginx (TLS, lab CA)              |
-                        |                               |
-                 +------+------+                 +------+------+
-                 |  Kafbat UI  |                 |   RustFS    |
-                 |  read-only  |                 |   console   |
-                 +------+------+                 +------+------+
-                        |                               |
- solace-1, VPN default  |                               |
- queue -> Kafka sender  |                               |
- to-nisshi              |                               |
-      |                 |                               |
-      v                 v                               |
- +----------------------------------+            +------+-------+
- | nisshi  (StatefulSet, nisshi-0)  |            | RustFS S3    |
- | 10.43.0.92:9092, cluster mdm     |            | rustfs-svc   |
- | raw topics: Kafka log only       |            |              |
- | lake topics: Delta writer -------+----------->| bucket lake  |
- | PostgreSQL storage engine        |            +------+-------+
- +----------------+-----------------+                   ^
-                  |                                     |
-                  v                                     |
-      lab-postgres -> 172.17.0.1:5432                   |
-      (compose container postgres, DB nisshi)           |
-                                                        |
- lake-maint CronJob (OPTIMIZE, VACUUM) -----------------+
- otel-collector (OTLP 4318) -> ServiceMonitor -> Prometheus, Grafana
- DMR (event mesh): guaranteed messages of VPN default -> q on solace-2
+ Mac browser, through ingress-nginx (TLS with the lab CA):
+   https://kafka.solace.lab                -> Kafbat UI (read-only)
+   https://lake.solace.lab/rustfs/console/ -> RustFS console
+ solace-2, VPN ssk                 ssk (StatefulSet, pod ssk-0,
+   Kafka sender to-ssk ----------> namespace ssk-solace-lab):
+   Kafka receiver from-ssk <------ 10.43.0.92:9092, Kafka cluster ssk,
+                                   plaintext, no authentication
+ ssk  Kafka log of every topic --> lab-postgres -> 172.17.0.1:5432
+                                   (compose container postgres, DB ssk)
+      lake topics --> Delta writer --> RustFS S3 (rustfs-svc), bucket lake
+ lake-maint CronJob (VACUUM, checkpoint) --> bucket lake
+ metrics  OTLP -> 172.17.0.1:4318 (otel-collector of the event mesh)
+          -> lab Prometheus -> Grafana dashboard "SSK"
 ```
-
-The broker `nisshi` keeps its Kafka log in the database `nisshi` of
-the lab Postgres (PostgreSQL storage engine) and runs `broker delta`:
-a lake topic (one with a JSON schema) is validated and also written as
-a Delta table `s3://lake/nisshi.<topic>` to RustFS. The Delta commit
-runs inside the produce transaction, so a failed lake write rolls the
-produce back. A raw topic (`nisshi.schema.validation=false`) stays
-byte-exact in the Kafka log and never reaches the lake. The rules are
-in [Topic Contract](#topic-contract).
 
 ## Components
 
-**nisshi** -- `ghcr.io/nisshi-io/nisshi` (digest-pinned main build,
-mirrored to `registry.solace.lab/ssk/nisshi`)
-
-- The only broker: StatefulSet `nisshi` with one pod `nisshi-0`
-  (target of the live pod-delete act of the demo, graceful delete
-  only). It carries the Solace bridge and writes the lake, so a
-  restart interrupts both.
-- Service `nisshi`, fixed ClusterIP `10.43.0.92` (also the advertised
-  listener), port 9092, Kafka cluster id `mdm`, no authentication,
-  plaintext
-- Storage engine PostgreSQL ("Suitable for production" in Nisshi) on
-  database and role `nisshi` of the lab Postgres; retention and
-  compaction apply. The broker starts only when Postgres answers.
-- `broker delta`: Delta lake `s3://lake` on RustFS, tables
-  `nisshi.<topic>`; JSON schemas from ConfigMap `nisshi-schemas` (and
-  the optional `nisshi-schemas-demo`) mounted at `/schema`
-- Topic auto-creation is off; every topic is created with its configs
-- Sizing (assumptions until measured): requests 100m CPU and 256Mi,
-  limit 1Gi, 2 Tokio worker threads, PostgreSQL pool 16, decoded
-  produce budget 256 MiB, maintenance sweep every hour
-- Fed by the Solace Kafka sender `to-nisshi`
-
-**rustfs** -- `rustfs/rustfs` (Helm chart 1.0.7, standalone)
-
-- Service `rustfs-svc`: S3 9000, console 9001; volume `rustfs-data`
-  (20Gi, `local-path`, survives `helm uninstall`)
-- Bucket `lake`, created by the Job `rustfs-buckets`
-- Console `https://lake.solace.lab/rustfs/console/`; in RustFS 1.0.7
-  the console listener also serves the S3 and admin API, so this
-  host exposes them too, guarded only by the RustFS root keys (lab
-  trade-off, reachable from the LAN like every lab ingress host)
-
-**kafka-ui** -- `ghcr.io/kafbat/kafka-ui` (v1.5.1)
-
-- Always on, read-only, one cluster (`nisshi`), no login
-- `https://kafka.solace.lab`; anyone who reaches the ingress (Rancher
-  Desktop forwards 443 on all Mac interfaces) can browse topics and
-  read messages
-- Expected gaps with Nisshi: no topic sizes, broker version
-  "Unknown", no ACL tab
-
-**otel-collector** -- `otel/opentelemetry-collector-contrib`
-
-- Receives the OTLP metrics of the broker nisshi (4318), exposes them on
-  8889 for the lab Prometheus (ServiceMonitor), Grafana dashboard
-  "SSK - Nisshi" in folder `SSK`
-
-**kcat** -- own image `registry.solace.lab/ssk/kcat`
-
-- Small toolbox pod for Kafka from the command line
-
-**lake-maint** -- own image `registry.solace.lab/ssk/lake-maint`
-
-- CronJob every 30 minutes: Delta OPTIMIZE compact (today's UTC
-  partition for tables with partition columns, else the whole table;
-  the smoke table has none), VACUUM, checkpoint, log cleanup
-- Smoke helpers: `wait-commit` (Job `ssk-smoke-lake-check`) and
-  `kafka-delete-groups` (Job `ssk-smoke-groups`)
-
-**lab-postgres** -- selectorless Service + EndpointSlice
-
-- Points to `172.17.0.1:5432`, the compose container `postgres`
-  (PostgreSQL 18); managed from here only by `docker exec` and
-  `docker start`
-- Holds the Kafka log of `nisshi`: while Postgres is down, the broker,
-  the Solace bridge and the lake are down
-
-## Solace Side
-
-VPN `default` on solace-1 belongs to the event mesh. SSK adds only
-its own objects, from its own Terraform root `terraform/` with a
-local state:
-
-- Client profile `ssk-client`, ACL profile `ssk-smoke`, client
-  username `ssk-smoke` (REST publish of the smoke test)
-- Queue `dmq.bridge` (dead message queue of the bridge queues)
-- Kafka sender `to-nisshi` -> `10.43.0.92:9092` (plaintext, no
-  authentication, idempotence off)
-
-Every SSK name and cleanup pattern is in `names.yaml`; Terraform and
-the scripts read it, and cleanup never touches anything else.
-
-Side effects of using VPN `default` (owner decision 2):
-
-- Every guaranteed message in VPN `default` is copied by DMR into
-  queue `q` on solace-2 (no consumer, no TTL), including the two
-  smoke messages per run
-- The tracing filter `>` of the event mesh covers SSK traffic
-- SSK shares the 10 GB spool quota of VPN `default`
-
-Counter-measures are decided after spike G0-00.
+- **ssk**: the only broker (StatefulSet `ssk`, pod `ssk-0`, Service
+  `ssk` at the fixed ClusterIP `10.43.0.92`, also the advertised
+  listener); it carries the Solace bridge and writes the lake, so a
+  restart interrupts both. Image: the latest published Nisshi main
+  build (`ghcr.io/nisshi-io/solace-nisshi:edge`), copied to
+  `registry.solace.lab/ssk/ssk` and deployed by digest; no Nisshi
+  release has the per-topic lake gate yet (upstream #1295), without
+  which a raw topic fails every produce.
+- **rustfs**: RustFS 1.0.7 (Helm chart, standalone), Service
+  `rustfs-svc` (S3 9000, console 9001), volume `rustfs-data` (20Gi),
+  bucket `lake`, the documented default login `rustfsadmin` /
+  `rustfsadmin` (Secret `rustfs-secret`; RustFS cannot turn it off)
+- **kafka-ui**: Kafbat UI v1.5.1, always on, read-only, no login; with
+  Nisshi it shows no topic sizes, broker version "Unknown", no ACL tab.
+- **kcat**: the toolbox pod `deploy/kcat` (own image `ssk/kcat`)
+- **lake-maint**: CronJob (own image `ssk/lake-maint`), every 30
+  minutes (UTC): VACUUM (files removed more than 1 h ago), checkpoint
+  and log cleanup of the Delta table of every lake topic. The broker's
+  sweep compacts and Z-orders the tables it has written since its start
+  (others keep their small files until their next write) but never
+  vacuums; lake-maint never compacts (a second compactor can duplicate
+  rows). A run lasts seconds: between runs no lake-maint pod runs (the
+  pod of the last run shows `Completed`).
+- **VPN `ssk`** on solace-2, from the Terraform root `terraform/` (local
+  state there): basic authentication (internal), spool quota 1000 MB,
+  DMR and the AMQP, MQTT and REST listeners off; queues
+  `#DEAD_MSG_QUEUE` and `smoke`, Kafka sender `to-ssk` and Kafka
+  receiver `from-ssk` (the loop of the [smoke test](#smoke-test)). No
+  client can log in, so only the Kafka bridge moves messages in it.
+  `./stop.sh` deletes the whole VPN, also objects that you add to it.
 
 ## Topic Contract
 
-Every topic on `nisshi` is created explicitly with its configs.
-`AUTO_CREATE_TOPICS_ENABLE` is `false`: Nisshi's default auto-creates
-topics without configs, and such a topic fails every produce. There
-is no broker-wide default for the `nisshi.*` keys or for retention.
+Every topic on `ssk` is created explicitly with its configs:
+auto-creation is off (an auto-created topic has no configs and fails
+every produce), and the broker has no setting for a broker-wide
+default of the `nisshi.*` keys or of retention.
 
-- **Raw topics** (targets of Solace Kafka senders, smoke in and out,
-  later changelog and rejects): `--partitions 1`,
-  `nisshi.schema.validation=false` and an explicit `retention.ms`
-  (smoke: `3600000`; a history topic of the demo: `-1`). No schema
-  file; records stay byte-exact, are never validated and never reach
-  the lake. The broker logs one WARN per topic and process: "the
-  topic is not written to the data lake".
-- **Lake topics**: a schema file `/schema/<topic>.json` (ConfigMap
-  `nisshi-schemas`, for the demo `nisshi-schemas-demo`),
-  `nisshi.lake.z_order=<column>` (a non-empty column that is not a
-  partition column; smoke: `key`) and an explicit `retention.ms`.
-  Records are validated and written to `s3://lake/nisshi.<topic>`; a
-  schema violation answers INVALID_RECORD (87) for the whole batch and
-  uses no offset.
-- **Curated topic** (later demo): a lake topic plus
-  `cleanup.policy=compact`; compaction keeps the newest record per
-  non-null key at the next sweep.
+- **Raw topics** (targets and sources of the Solace Kafka bridge):
+  `--partitions 1`, `nisshi.schema.validation=false`, an explicit
+  `retention.ms`, no schema file. Records stay byte-exact and never
+  reach the lake.
+- **Lake topics**: a schema file `k8s/schemas/<topic>.json`,
+  `nisshi.lake.z_order=<column>` (a non-empty, non-partition column)
+  and an explicit `retention.ms`. Records are validated and also
+  written to `s3://lake/ssk.<topic>` inside the produce transaction (a
+  failed lake write rolls the produce back); a schema violation
+  answers INVALID_RECORD (87) for the whole batch.
+- **Compacted topics**: a lake topic plus `cleanup.policy=compact`; the
+  next sweep keeps the newest record per non-null key.
+
+`start.sh` creates the smoke topics so: raw `smoke.in.v1` and
+`smoke.out.v1`, lake `smoke.lake.v1` (Z-order `key`), retention 1 h.
+More (the CLI defaults to 3 partitions and refuses an existing topic):
 
 ```bash
-# raw topic
-kubectl -n ssk-solace-lab exec nisshi-0 -- /nisshi topic create <topic> \
+kubectl -n ssk-solace-lab exec ssk-0 -- /nisshi topic create <topic> \
   --partitions 1 --config nisshi.schema.validation=false \
-  --config retention.ms=<ms>
-# lake topic (the schema file must be in /schema first)
-kubectl -n ssk-solace-lab exec nisshi-0 -- /nisshi topic create <topic> \
+  --config retention.ms=<ms>                        # a raw topic
+# a lake topic: first add k8s/schemas/<topic>.json and run ./start.sh
+# (it restarts ssk-0 with the new schema; the Solace bridge pauses)
+kubectl -n ssk-solace-lab exec ssk-0 -- /nisshi topic create <topic> \
   --partitions 1 --config nisshi.lake.z_order=<column> \
   --config retention.ms=<ms>
 ```
 
-Rules and traps:
-
-- The UNKNOWN_SERVER_ERROR trap: a topic with neither the flag nor a
-  schema file fails every produce with UNKNOWN_SERVER_ERROR (-1). The
-  client sees only a generic text (`nisshi cat` exits 4, librdkafka
-  reports "Unknown broker error"); the reason `TopicWithoutSchema` is
-  only in the broker log (`produce failed ... TopicWithoutSchema`),
-  and the topic create itself succeeds. The smoke test proves this
-  guard on every run.
-- Without `retention.ms`, PostgreSQL deletes records after 7 days.
-  Retention and DeleteRecords trim the Kafka log only, not the Delta
-  table.
-- Every lake topic needs `nisshi.lake.z_order`: the broker's sweep
-  runs Delta compact and Z-order per table and stops at the first
-  table without it ("Z-order requires at least one column"), so later
-  tables get no OPTIMIZE. Z-order rewrites every lake table on every
-  sweep (one OPTIMIZE commit and one Parquet file per table), even
-  without new data.
-- Never `nisshi.lake.sink=true` on a topic that is read through Kafka
-  (it keeps the records only in the lake table, a fetch returns
-  none). Never `nisshi.schema.validation=false` on a lake topic (it
-  silently admits invalid records and keeps them out of the lake).
-- Configs change only through IncrementalAlterConfigs: the Nisshi CLI
-  has no alter or describe command, and AlterConfigs is unsupported.
-  `nisshi.lake.z_order` is cached until a broker restart, and that
-  restart also stops the Solace bridge.
-- Lake rows are at-least-once and carry no offset column. Arrow types
-  come from the record values, not from the schema: mixed types in
-  one batch fail the produce with UNKNOWN_SERVER_ERROR.
-- The topic create of the CLI defaults to 3 partitions and refuses an
-  existing topic (exit 4); always pass `--partitions 1`.
+- A topic with neither the flag nor a schema file is created, but
+  every produce fails with UNKNOWN_SERVER_ERROR (-1; librdkafka says
+  "Unknown broker error"); the reason `TopicWithoutSchema` is only in
+  the broker log (`kubectl -n ssk-solace-lab logs ssk-0 -c ssk`).
+- Without `retention.ms` PostgreSQL deletes records after 7 days;
+  retention and DeleteRecords never touch the Delta table. Never delete
+  a Delta table by hand (RustFS console or S3 API): the broker's cached
+  handle of it stays broken until `ssk-0` restarts.
+- A lake topic without `nisshi.lake.z_order` stops the broker's sweep
+  at its table ("Z-order requires at least one column"), so later
+  tables get no OPTIMIZE.
+- Never `nisshi.lake.sink=true` on a topic read through Kafka (a fetch
+  returns nothing), never `nisshi.schema.validation=false` on a lake
+  topic (it keeps the records out of the lake, unvalidated).
+- Configs change only through IncrementalAlterConfigs of a Kafka admin
+  client (not the CLI); `nisshi.lake.z_order` is cached until a restart.
+- Lake rows are at-least-once, without an offset column. Arrow types
+  come from the record values, not the schema: mixed types in one batch,
+  or a type change after the first batch, fail the produce with
+  UNKNOWN_SERVER_ERROR.
 
 ## Prerequisites
 
-- `event-mesh-deployment` running (`terraform/terraform.tfvars` of
-  the event mesh present; SEMP of solace-1 reachable)
-- [`solace-lab-infrastructure`](https://github.com/martensa/solace-lab-infrastructure)
-  installed: NGINX Ingress, cert-manager with the lab CA, Kyverno,
-  trust-manager, registry `registry.solace.lab`, monitoring stack
-  (optional: without the ServiceMonitor CRD the ServiceMonitor is
-  left out)
-- Lab Postgres, managed outside this repo (here the compose project
-  in `~/docker-compose/postgres`): a Docker container named
-  `postgres` running PostgreSQL (tested with 18), port 5432 published
-  on the docker0 gateway `172.17.0.1`, the superuser `postgres`
-  usable through `docker exec postgres psql -U postgres` without a
-  password, password logins over TCP allowed in `pg_hba.conf` (the
-  image default), and at least `NISSHI_POOL_MAX_SIZE` + 10 free
-  connections (preflight checks that it runs and answers, and the
-  free connections)
-- An arm64 host (Apple silicon with Rancher Desktop): the lake-maint
-  wheels are hash-pinned for linux/arm64, so a build on another
-  architecture fails in `pip --require-hashes`
-- CLIs: kubectl, helm (tested with v4), terraform, jq, python3 with PyYAML,
-  openssl, curl, docker (with buildx), git, envsubst, shasum, perl
-- `docker login registry.solace.lab` once
-- Network on the first start: github.com (git cache of the Nisshi
-  pin), ghcr.io (first copy of the Nisshi image to the lab mirror;
-  Kafbat), Docker Hub (RustFS, busybox, the OTel collector and the
-  base images of the own images), the RustFS chart repository, PyPI
-  and the Alpine mirror (own images), the Terraform registry and
-  GitHub releases (provider download at the first `terraform init`)
-- `/etc/hosts` line (`start.sh` adds it with sudo when it runs from a
-  terminal, else it prints the command):
+- `event-mesh-deployment` running: `solace_2_url`, `solace_2_username`
+  and `solace_2_password` in its `terraform/terraform.tfvars` (read at
+  runtime, never copied), SEMP of solace-2 reachable and two free Kafka
+  bridges on solace-2 (it allows 10 senders plus receivers over all
+  VPNs). Its OTel collector `otel-collector` is needed for metrics only.
+- `solace-lab-infrastructure`
+  (<https://github.com/martensa/solace-lab-infrastructure>): NGINX
+  Ingress, cert-manager with the lab CA, trust-manager, Kyverno and the
+  registry `registry.solace.lab`; its monitoring stack is optional.
+- Rancher Desktop on an arm64 Mac (the lake-maint wheels are locked for
+  linux/arm64), kube context `rancher-desktop`, StorageClass
+  `local-path`. A first start needs 2 GiB available memory and 25 GiB
+  free disk on the node; the ClusterIP `10.43.0.92` and the hosts
+  `kafka.solace.lab` and `lake.solace.lab` must be free.
+- The lab Postgres, managed outside this repo (here the compose project
+  in `~/docker-compose/postgres`): a container `postgres` (tested with
+  PostgreSQL 18), port 5432 on the docker0 gateway `172.17.0.1`, the
+  superuser `postgres` through `docker exec` without a password,
+  password logins over TCP (the image default) and `SSK_POOL_MAX_SIZE`
+  plus 10 free connections. `start.sh` starts it but never creates it.
+- CLIs: docker with buildx, kubectl, helm (tested with v4), terraform
+  (1.5 or later), jq, curl, openssl, python3, GNU envsubst (gettext),
+  shasum and timeout; `docker login registry.solace.lab` once.
+- Network: ghcr.io, `charts.rustfs.com` and `registry.terraform.io` on
+  every start; offline, a running deployment keeps its broker build, its
+  RustFS release (same chart version and image in `defaults.env`) and
+  the installed provider, each with a WARNING. Docker Hub, PyPI and the
+  Alpine mirror for missing images, and `github.com` (the provider) on
+  the first start and after every `./stop.sh`.
+- The `/etc/hosts` line (`start.sh` adds it, see [Start](#start)):
 
 ```text
 127.0.0.1 kafka.solace.lab lake.solace.lab # ssk-deployment
 ```
 
-## Quick Start
-
-### Start
+## Start
 
 ```bash
 ./start.sh
 ```
 
-This script performs the following steps (each one idempotent; a
-re-run is the documented recovery):
+Run the scripts as your own user in a terminal: they refuse root (for
+example `sudo ./start.sh`) and call sudo, which asks for your password,
+only for the `/etc/hosts` line. Without a terminal on stdin and stdout
+(also behind a pipe such as `| tee`) they print that command instead,
+and `./stop.sh` then lists the line under "Left over".
 
-1. Environment: checks the CLIs and PyYAML, creates `.env` from
-   `.env.example` on the first run and fills the generated secrets,
-   validates the tunables, the pin and `names.yaml`. Adds the
-   `/etc/hosts` line with sudo when stdin and stdout are a terminal
-   (`scripts/hosts.sh --apply --yes`; sudo asks for the password);
-   otherwise, or when that fails, a WARNING prints the command. This
-   never fails the run.
-2. Preflight (`preflight.sh`); starts a stopped `postgres` container,
-   nothing else; NOT READY stops the run
-3. Images: the Nisshi pin (`scripts/pin-images.sh`: mirror copy and
-   guards, see [Nisshi Image Pin](#nisshi-image-pin)), builds the own
-   images `lake-maint` and `kcat` (only when neither a local image nor
-   the lab registry has the tag) and pushes them, renders `k8s/` into
-   `.rendered/k8s/`
-4. Database and role `nisshi` in the lab Postgres (docker exec)
-5. Namespace `ssk-solace-lab` (Pod Security `restricted`), Secrets
-   `rustfs-root` and `nisshi-pg`, RBAC, `lab-postgres`, then a
-   server-side admission dry run of all other manifests (a Pod
-   Security warning fails it too)
-6. RustFS (Helm, chart cached in `.cache/`, rendered chart dry-run
-   first), bucket `lake`, console ingress
-7. OTel collector, ServiceMonitor, Grafana dashboard
-8. Broker `nisshi` (PostgreSQL engine and Delta lake, `10.43.0.92`)
-   with the schema ConfigMap; a pod that waits out a CrashLoopBackOff
-   (Postgres was down) is restarted, then the rollout gets 180 s
-9. Kafbat UI (one cluster, no login), kcat, lake-maint CronJob
-10. Solace objects in VPN `default` (Terraform; refuses to adopt an
-    existing object that is not in the SSK state), waits for the
-    sender `to-nisshi` to come up
-11. End-to-end smoke test; with `--with-demo` the demo install runs
-    only after a green smoke test; then the summary with all
-    endpoints, the Nisshi build and the `/etc/hosts` state (always
-    printed)
+`start.sh` takes no arguments (`-h` prints the usage) and is
+idempotent: it is the recovery after a partial failure or a Rancher
+Desktop restart, and a re-run restarts nothing unless `edge` carries a
+new main revision, a schema file changed or a value in `defaults.env`
+changed (a new revision, a schema or a broker tunable rolls `ssk-0`,
+which pauses the Solace bridge and the lake). Only one `start.sh`,
+`stop.sh` or `scripts/smoke.sh` runs at a time.
 
-The exit code is the one of the smoke test (or of the demo install
-when that failed).
+1. **Environment**: the CLIs, the kube context, `defaults.env`.
+2. **Preflight**: read-only checks, each failure with its fix; it may
+   start a stopped `postgres` and add the `/etc/hosts` line.
+3. **Images**: the newest `edge` build copied by digest to the lab
+   registry; `lake-maint` and `kcat` built only when missing.
+4. **Namespace** `ssk-solace-lab`, admission dry run of all manifests.
+5. **Postgres**: Secret `ssk-pg`, role and database `ssk`.
+6. **RustFS**: Helm chart (sha256 checked; without the chart host a
+   deployed release of the same chart version and image stays), bucket
+   `lake`, console.
+7. **Broker** `ssk`: rollout up to 180 s; a new build that does not
+   become Ready makes way for the previous build again
+   ([Troubleshooting](#troubleshooting)).
+8. **Smoke topics**, each created when missing.
+9. **Kafbat UI, kcat, lake-maint, dashboard**.
+10. **Solace**: `terraform apply`, then up to 60 s for the Kafka bridge.
+11. **Smoke test**: a failure fails the run.
+12. **lake-maint**: one run now (Job `lake-maint-start`, up to 300 s).
+13. **Registry tidy**: superseded tags of the three `ssk/*` repositories.
+14. **Summary**: the broker build (revision, index digest, creation
+    date), the endpoints, the lake-maint result and every WARNING.
 
-Flags:
+Exit 0 when everything is deployed and the smoke test passed, else 1;
+timeouts in step 9 and failures in steps 12 and 13 are WARNINGs.
 
-- `--with-demo` -- also runs `../ssk-mdm-demo/install.sh` after a
-  green smoke test (a note until the demo exists)
-- `--skip-smoke` -- skips the smoke test (not together with
-  `--with-demo`)
-- `--allow-nisshi-downgrade` -- accepts a pin that does not descend
-  from the deployed build, or a deployment without revision (0.8.2)
-
-### Preflight
-
-`./preflight.sh` (exit 0 = READY, 1 = NOT READY) runs 14 checks and
-fixes only one thing, a stopped `postgres` container:
-
-1. CLIs, PyYAML, the fixed names of `names.yaml`, tunables, Nisshi pin
-   and overrides
-2. Kubernetes context `rancher-desktop`, API reachable
-3. Lab platform: Kyverno, IngressClass `nginx`, ClusterIssuer
-   `solace-lab-ca-issuer`, StorageClass `local-path`, trust Bundle,
-   ServiceMonitor CRD (a warning only)
-4. Docker daemon, and a `docker login` entry for
-   `registry.solace.lab` in the docker config (step 3 of `start.sh`
-   pushes lake-maint and kcat there): `[WARN]` without one, since a
-   credential store can hold the login without an entry. The real
-   test is the authenticated registry read: step 12 fails without a
-   login (401). `start.sh` skips step 12; there the pin step only
-   warns while ghcr.io serves the build (else it stops with "no
-   verified source"), and `build-images.sh` stops the run at its push
-   (or earlier, at a rebuild that cannot run)
-5. Event mesh: SEMP of solace-1
-6. VPN `default` up (spool usage as a hint)
-7. Kafka bridge budget: two free (sender and smoke receiver)
-8. Lab Postgres: running (else `docker start`, `[FIXED]`), ready, and
-   at least `NISSHI_POOL_MAX_SIZE` + 10 free connections
-9. Fixed ClusterIP `10.43.0.92` free or held by Service `nisshi`
-10. Retired two-role layout: `[FAIL]` while `deploy/nisshi-lake` or
-    `svc/nisshi-lake` exists (run `./stop.sh` first, or
-    `./stop.sh --purge`); a NOTE when database `nisshi` still holds the
-    old cluster `mdm-lake`
-11. Ingress hosts not used by another namespace
-12. Nisshi image pin (`scripts/pin-images.sh --check`: a WARNING line
-    becomes `[WARN]`, an ERROR line `[FAIL]`, the others `[OK]`;
-    skipped when `start.sh` calls preflight, step 3 resolves it)
-13. Node resources (skipped while `nisshi-0` runs): at least 2 GiB
-    available memory (SSK requests 976 MiB, 1168 MiB while lake-maint
-    runs; below 3 GiB a warning) and 25 GiB disk unless the PVC exists
-14. Clock of solace-1 against the Mac
-
-Hints follow: solace-1 version, DMR link and link queue, queue `q` on
-solace-2, event-mesh containers and the `/etc/hosts` line.
-
-### Stop
+## Stop
 
 ```bash
-./stop.sh            # keeps the data
-./stop.sh --purge    # removes the data too
+./stop.sh
 ```
 
-`./stop.sh` removes the Solace runtime objects (by the name list),
-destroys the SSK Terraform objects, deletes the workloads first (the
-broker `nisshi`, lake-maint, Kafbat, kcat, the collector), uninstalls
-RustFS and deletes every other Kubernetes object labelled
-`app.kubernetes.io/part-of=ssk-deployment`, plus the TLS Secrets. It
-keeps the database `nisshi` (topics, offsets), the RustFS volume
-(bucket `lake`), the Secrets `rustfs-root` and `nisshi-pg`,
-`.rendered/images.env` (the build of the last start, read by the
-revision guard), the namespace, `.env`, the `/etc/hosts` line, the
-registry images and the Terraform provider cache.
+`stop.sh` takes no arguments and removes everything that `start.sh`
+created, data included, by fixed names (no `terraform destroy`), so it
+also works after a failed start or with a lost Terraform state, and a
+re-run is always safe. It never forces a Kubernetes or docker delete,
+never prunes and never touches other namespaces, VPNs or the event mesh.
 
-`./stop.sh --purge` (asks first; `--yes` without a terminal)
-additionally deletes the Terraform state (with `.terraform/` and the
-lock file, only after a destroy), the namespace with the volume and
-the Secrets, the database and role `nisshi`, the `/etc/hosts` line
-(`scripts/hosts.sh --remove` asks again; sudo) and `.rendered/` (only
-once the database is gone). `.env` stays so that a fresh start
-reuses the secrets, and so does `state-archive/`: its archived states
-hold the smoke password, so delete it by hand when it is no longer
-needed. What a purge could not remove (Postgres down: the
-database and `.rendered/`; no terminal for sudo: the hosts line; event
-mesh down: the Terraform state) is listed under `== Kept` with a
-warning.
+1. **Environment**: the CLIs, the kube context, `defaults.env`; without
+   them it exits 1 before any change. Later steps go on after a failure.
+2. **Solace**: deletes VPN `ssk` through SEMP, bottom-up: each Kafka
+   receiver (disable, delete its topic bindings, delete), each Kafka
+   sender (delete its queue bindings, delete), each queue and topic
+   endpoint, then the VPN (disable, delete). The local Terraform files
+   go once the VPN is gone.
+3. **Kubernetes**: `helm uninstall rustfs`, the namespace with all in
+   it, then the RustFS volume with its host directory.
+4. **Postgres**: drops the database (`WITH (FORCE)`, which ends its open
+   sessions) and the role `ssk`; a stopped container `postgres` is started
+   first and stays running.
+5. **Registry**: every tag of `ssk/ssk`, `ssk/lake-maint` and `ssk/kcat`.
+6. **Local docker**: the exited containers of the namespace, the build
+   records of the own images, and the images of
+   `registry.solace.lab/ssk/*`, `rustfs/rustfs` and
+   `ghcr.io/kafbat/kafka-ui`, chosen by name in any tag or digest, unless
+   a container outside the namespace uses one; build cache and base
+   images stay.
+7. **/etc/hosts**: removes the `# ssk-deployment` line with sudo.
+8. **Final check**: "Removed", "Kept on purpose", "Not removable by
+   SSK", "Notes", then "Nothing left: SSK is removed." (exit 0) or
+   "Left over" with a fix for each item (exit 1).
 
-A Solace object that `stop.sh` could not remove (for example a smoke
-queue with a bound consumer) ends the run with a warning;
-`scripts/solace-cleanup.sh` alone exits 3 in that case.
+Most "Left over" items come from a missing piece: SEMP of solace-2, the
+container `postgres` (its volume `postgres_postgresql` may still hold
+the database), the registry login, the docker daemon or a terminal for
+sudo. Follow the fix of each item, then run `./stop.sh` again.
 
-Further flags: `--with-demo` (runs `../ssk-mdm-demo/uninstall.sh`
-first, with `--purge --yes` when the purge is confirmed, and checks
-that the cockpit is halted; without it, stop refuses while the demo
-state still holds broker objects or demo pods run) and `--dry-run`
-(prints `WOULD delete ...` only).
-
-Objects of the retired two-role layout (`deploy/nisshi-lake`,
-`svc/nisshi-lake`) carry the same labels and go with a plain stop. The
-bucket `nisshi` on the volume and the Secret `kafka-ui-auth` stay until
-`--purge`.
-
-### Status
-
-```bash
-./status.sh       # read-only; exit 0 = core healthy
-./preflight.sh    # checks only; exit 0 = READY
-```
-
-`status.sh` shows the workloads, the topic count of `nisshi (mdm)`,
-the row `Nisshi build` (channel, revision, index digest and source of
-the last start, and whether pod `nisshi-0` runs that digest), the
-PVC, the Postgres row `DB nisshi (Kafka log + lake writer)` with
-size, connections and the Kafka clusters in the database, the Solace
-side (VPN, sender, `dmq.bridge`, Kafka bridges, DMR hints) and the
-endpoints. Core = broker `nisshi`, RustFS, database `nisshi`, SEMP
-and the sender `to-nisshi` up.
+The registry API cannot delete blobs or repository names: the blobs of
+`ssk/*` stay until the registry owner runs a plain garbage collect
+(never `--delete-untagged`; the lab registry caches blob descriptors in
+memory, so restart it afterwards), and the three repository names stay
+in the catalog (`/v2/_catalog`) for good.
+Untagged manifests of a cut-off copy or push, or of a tag pushed again
+with another build, stay too: no tag leads to them, so `stop.sh` cannot
+see them, and a plain garbage collect keeps them.
 
 ## Configuration
 
-### Environment Variables
+`defaults.env` (tracked, no secrets) holds every setting as a
+`KEY=value` line; a missing or empty key stops the scripts.
 
-`.env` (gitignored, mode 600) is created by `start.sh` from
-`.env.example`. Generated secrets (random hex, never printed):
+- `SSK_SOURCE_REPO`, `SSK_SOURCE_TAG`: the broker build,
+  `ghcr.io/nisshi-io/solace-nisshi:edge` (the only upstream tag that
+  follows main; `latest` is release 0.8.2, without the lake gate)
+- `RUSTFS_*`, `BUSYBOX_IMAGE_*`, `KAFBAT_IMAGE`: third-party versions
+  (images by digest, the chart by sha256). `./stop.sh` removes the local RustFS
+  and Kafbat images in any version, so change those repositories only after it.
+- `REGISTRY`, `LAKE_MAINT_VERSION`, `KCAT_VERSION` (an Alpine package
+  release), `PYTHON_BASE_IMAGE`, `ALPINE_BASE_IMAGE`: the own images,
+  tagged `<version>-<hash of their sources>`
+- `SSK_MAINTENANCE_INTERVAL` (`1h`, unit `s`, `m`, `h` or `d`, at most
+  365d): the broker's sweep (retention, compaction, Delta compact, Z-order)
+- `SSK_POOL_MAX_SIZE` (`16`, 2 to 262143): the PostgreSQL pool
+- `SSK_PRODUCE_DECODED_BYTES` (256 MiB, 16 MiB to 4 GiB, a WARNING
+  above 768 MiB with the pod limit 1Gi): the decoded produce budget
+- `LAKE_MAINT_SCHEDULE` (`*/30 * * * *`, UTC): the lake-maint CronJob
+- `SOLACE_TESTED_VERSION`: the tested solace-2 version (a hint only)
 
-- **RUSTFS_ACCESS_KEY**, **RUSTFS_SECRET_KEY** -- RustFS root keys
-  (also the console login)
-- **NISSHI_PG_PASSWORD** -- password of the Postgres role `nisshi`
-- **SSK_SMOKE_PASSWORD** -- Solace client username `ssk-smoke`
-
-Overrides belong in `.env`, which may override any key of
-`defaults.env` (a value in the shell environment does not). For the
-Nisshi keys (`NISSHI_CHANNEL`, `NISSHI_PIN_DIGEST`,
-`NISSHI_PIN_REVISION`, `NISSHI_RELEASE_FLOOR`, `NISSHI_MIRROR_REPO`,
-`NISSHI_IMAGE_REPO`, `NISSHI_GIT_URL`) and the tunables below, an
-empty value means the default. A pin key (`NISSHI_CHANNEL`,
-`NISSHI_PIN_DIGEST`, `NISSHI_PIN_REVISION`, `NISSHI_RELEASE_FLOOR`)
-in `.env` with another value than `defaults.env` is a trial override:
-`pin-images.sh` warns on every run until it is removed. An old
-`.env`:
-
-- a non-empty `NISSHI_VERSION` stops every script that reads `.env`
-  (the build is pinned in `defaults.env`); remove the line
-- `NISSHI_LAKE_MAINTENANCE_INTERVAL` and `NISSHI_LAKE_POOL_MAX_SIZE`
-  (names of the retired lake broker) are used as the new names with
-  one WARNING each; the new name wins when both are set
-- `KAFBAT_USER` and `KAFBAT_PASSWORD` are ignored (Kafbat has no
-  login)
-
-Empty a generated key to rotate it; the next `start.sh` writes a new
-value and updates the Secret, the Postgres role or the Solace user.
-The pod templates carry a content hash of each Secret (annotations
-`ssk.solace.lab/*-sha`), so the consumers roll on that run, or on
-the next one if that run died half-way.
-
-### Tunables
-
-Defaults in `defaults.env`, checked by `validate_tunables` before
-anything runs:
-
-- **NISSHI_MAINTENANCE_INTERVAL** (`1h`) -- the broker's sweep: Kafka
-  retention and compaction plus Delta compact and Z-order of every
-  lake table; a number with the unit `s`, `m`, `h` or `d`, non-zero,
-  at most 365d
-- **NISSHI_POOL_MAX_SIZE** (`16`) -- PostgreSQL pool of the broker,
-  2 to 262143; preflight needs the pool plus 10 free connections
-- **NISSHI_PRODUCE_DECODED_BYTES** (`268435456`, 256 MiB) -- decoded
-  produce budget, 16 MiB to 4 GiB, a WARNING above 768 MiB (pod limit
-  1Gi); Nisshi's own default (at least 1 GiB) is above the pod limit
-- **LAKE_MAINT_SCHEDULE** (`*/30 * * * *`) -- the lake-maint CronJob,
-  five cron fields
-
-The sizing values are assumptions until measured; the numbers of the
-first single-role run go to the Status section at the end.
-
-### Pinned Versions
-
-`defaults.env` (tracked, no secrets) holds every image and chart pin:
-the Nisshi build (next section), the RustFS chart 1.0.7 (with its
-sha256), the RustFS, busybox, Kafbat (v1.5.1), OTel collector
-(0.149.0) and base images (all by digest), the own image versions
-(`LAKE_MAINT_VERSION`, `KCAT_VERSION`), the tunables and
-`SOLACE_TESTED_VERSION` (a preflight hint). Two pins live elsewhere:
-the lake-maint wheels with their hashes (linux/arm64) in
-`images/lake-maint/requirements.txt` and the solacebroker provider in
-`terraform/provider.tf`. `KCAT_VERSION` names an Alpine package
-release; an Alpine branch keeps only the newest release, so when a
-fresh build cannot find it, set `KCAT_VERSION` in `defaults.env` to
-the release the Alpine mirror offers.
-
-A re-run works offline: the RustFS chart is pulled once, verified
-against `RUSTFS_CHART_SHA256` and cached in `.cache/` (gitignored);
-the Nisshi image comes from the lab mirror once it is copied there;
-the own images come from the lab registry when the local copy is gone
-(a rebuild would need PyPI and the Alpine mirror); and when
-`terraform init` cannot reach the registry, Terraform uses the
-provider already installed in `terraform/.terraform` (warning). Not
-offline: the first start after a purge (the purge removes that
-provider), a missing mirror tag (ghcr.io), the first floor check
-(github.com) and `NISSHI_CHANNEL=release` (github.com at every
-start). The third-party images (RustFS, busybox, Kafbat, the OTel
-collector, the base images of a rebuild) come from the node's image
-cache; a node without them needs Docker Hub and ghcr.io.
-
-### Nisshi Image Pin
-
-No Nisshi release contains the per-topic lake gate (#1295, commit
-`2c5253b`), which `nisshi.schema.validation=false` needs to keep a
-raw topic out of the lake; without it every raw topic fails with
-UNKNOWN_SERVER_ERROR. So the broker runs a main build pinned by
-digest in `defaults.env` (owner decision D7 as amended 2026-12-02):
-
-- `NISSHI_CHANNEL=edge` -- the pinned build: `NISSHI_PIN_DIGEST` (the
-  ghcr index digest, today `sha256:d9fc5cf9...`) and
-  `NISSHI_PIN_REVISION` (today `77c6ca2`, v0.8.2-131-g77c6ca2)
-- `NISSHI_RELEASE_FLOOR` -- `2c5253b` (#1295); every build must
-  contain it
-- A main build still reports 0.8.2: a build is its digest and its
-  revision. The start summary and `status.sh` show
-  `<channel> rev <revision> <digest> (<source>)`.
-
-On every start `scripts/pin-images.sh` (step 3):
-
-1. Mirror: copies the verified ghcr index to
-   `registry.solace.lab/ssk/nisshi:edge-<revision 12>` with
-   `docker buildx imagetools create` (same bytes, same digest) and
-   checks the revision annotation of the copy. The copy runs only
-   after the guards 2 to 4 pass. A mirror tag with another digest is
-   accepted only with the same child manifests and platforms. A failed
-   copy gives a WARNING and the pod pulls from ghcr.io; no verified
-   source stops the run. A lab registry that cannot be read (down, or
-   401 without a `docker login`) fails `--check` (preflight `[FAIL]`),
-   because step 3 also pushes lake-maint and kcat there.
-2. Revision guard: the deployed revision (pod template annotation
-   `ssk.solace.lab/nisshi-revision` of `sts/nisshi`, else
-   `.rendered/images.env` of the last start) must be an ancestor of
-   the pin. An older build, another branch or a deployment without a
-   revision (0.8.2, two-role layout) stops the run unless
-   `--allow-nisshi-downgrade`. Git offline without the commits in the
-   cache: a WARNING.
-3. Release floor: the build must contain `NISSHI_RELEASE_FLOOR`; a
-   positive result is cached in `.cache/nisshi-pin-verified`; offline
-   and not cached: a WARNING.
-4. PostgreSQL guard (revision changed, database `nisshi` present):
-   the `nisshi_schema_version` row must equal the schema version of
-   the build, because main has no in-place migration (a database with
-   an older version refuses to start). Otherwise the run stops:
-   `./stop.sh --purge` (drops database `nisshi`) is needed. Postgres
-   down: a WARNING.
-5. Writes `.rendered/images.env` (channel, revision, digest, mirror
-   digest, image, source; mode 600).
-
-Git runs on a bare partial clone `.cache/nisshi.git` (about 4 MB,
-fetched from github.com once). Registry reads time out after 60 s,
-the copy after 900 s.
-
-```bash
-./scripts/pin-images.sh --check          # read-only; exit 0 = image and registry OK
-./scripts/pin-images.sh --propose-edge   # vet ghcr :edge, print new pin lines
-```
-
-`--check` copies nothing and writes only to `.cache/`; preflight
-step 12 runs it. The pin changes only through the propose step:
-`--propose-edge` checks that ghcr `:edge` descends from the pin and
-contains the floor, compares the PostgreSQL schema of both builds and
-of the live database (`PURGE NEEDED` warnings), lists the commits
-since the pin with BREAKING marks and prints `NISSHI_PIN_DIGEST=` and
-`NISSHI_PIN_REVISION=` for `defaults.env`. It never edits
-`defaults.env` and never copies an image; the owner commits the two
-lines. `:edge` moves at 06:17 and 18:17 UTC. A rebuild of the pinned
-commit (same revision, new digest) is proposed only when the mirror
-tag already holds that rebuild (a trial pin copied it), or when the
-pinned build is gone from ghcr.io and the mirror tag is missing.
-Otherwise nothing is proposed while the mirror tag or ghcr.io still
-holds the pinned build; a WARNING then names a mirror tag that
-`start.sh` would refuse, or a registry that cannot be read. In every
-other case `--propose-edge` stops: on a mirror tag with another build
-or no image index (remove it, then re-run), on a pinned digest that
-is no image index (check `NISSHI_PIN_DIGEST`), or when a registry
-cannot be read and so it stays open whether the pinned build is still
-there. It never answers "nothing to propose" for a pin whose digest
-and revision name different builds (a typo in a trial pin): it stops,
-as `start.sh` does.
-
-Exit path to releases: once a release tag contains the floor, set
-`NISSHI_CHANNEL=release`; `pin-images.sh` then takes the newest
-`vX.Y.Z` that contains the floor and has a published image (a tag
-whose release run has not published yet is skipped with a WARNING)
-and pins its digest at deploy time. When ghcr.io does not serve that
-image, a mirror copy with the revision of the tag is used (a
-WARNING). Without such a copy the tag is skipped only when both
-registries answer that the image is missing; any other answer (a
-read error, no image index, a mirror copy of another revision) stops
-the run with "release vX.Y.Z cannot be verified: ...".
-Until a release tag contains the floor, `NISSHI_CHANNEL=release`
-stops with "no release contains NISSHI_RELEASE_FLOOR ... yet; keep
-NISSHI_CHANNEL=edge"; while the tags that contain it have no image
-yet, it stops with "no release that contains NISSHI_RELEASE_FLOOR
-... has an image yet; keep NISSHI_CHANNEL=edge".
-
-### Terraform
-
-The root `terraform/` has no tfvars file. The `tf` wrapper in
-`scripts/lib.sh` reads `solace_1_url`, `solace_1_username` and
-`solace_1_password` at runtime from
-`event-mesh-deployment/terraform/terraform.tfvars` and passes them,
-with `SSK_SMOKE_PASSWORD`, as `TF_VAR_*`. It refuses `-json`, `-out`,
-`console` and `state pull`, and keeps the state files at mode 600.
-
-- **solace_1_url** -- SEMP URL of solace-1
-- **solace_1_username**, **solace_1_password** -- SEMP admin
-  (sensitive)
-- **ssk_smoke_password** -- 48 hex characters (sensitive)
+Pinned elsewhere: the lake-maint wheels with hashes in
+`images/lake-maint/requirements.txt`, the solacebroker provider in
+`terraform/provider.tf`. The only generated secret, the password of the
+Postgres role `ssk`, lives only in the Secret `ssk-pg`.
 
 ## Smoke Test
 
-`scripts/smoke.sh` runs at the end of every `start.sh` (and alone).
-It proves both bridge directions, the lake (raw topics stay out of
-it) and the schema guard, then removes what it created. Shape of the
-report (`<t>` and `<n>` are the values of the run):
+`scripts/smoke.sh` runs at the end of every `start.sh`, and alone on a
+started deployment:
 
-```text
-== Smoke test (run r<UTC time>-<hex>)
-   Solace -> Kafka    OK   1 record on ssk.smoke.in.v1 in <t> s
-   Kafka -> Solace    OK   1 message(s) in queue ssk.smoke.out in <t> s
-   Lake (Delta)       OK   commit v<n> on s3://lake/nisshi.ssk.smoke.lake.v1 in <t> s; raw topics not in the lake
-   Schema guard       OK   produce on ssk.smoke.noschema.v1 refused (UNKNOWN_SERVER_ERROR, TopicWithoutSchema in the broker log)
-   Cleanup            OK   1 receiver, 1 topic binding, 1 queue binding, 2 queues, 2 topics, <n> consumer groups removed
-   NOTE: the guaranteed smoke messages were also copied by DMR into q on
-         solace-2 (VPN default, decision 2); they stay until consumed.
-```
+- **Bridge loop**: a record with the run id on `smoke.in.v1` ->
+  receiver `from-ssk` -> Solace topic `smoke/v1` -> queue `smoke` ->
+  sender `to-ssk` -> `smoke.out.v1`, where kcat must find it in 90 s.
+- **Lake**: a record on `smoke.lake.v1` must give a new Delta WRITE
+  commit on `s3://lake/ssk.smoke.lake.v1` within 120 s (Job
+  `ssk-smoke-lake-check`), and the raw topics must have no Delta table.
 
-The two guaranteed smoke messages are also copied by DMR into queue
-`q` on solace-2 and stay there until consumed. The raw topics
-`ssk.smoke.in.v1` and `ssk.smoke.out.v1`
-(`nisshi.schema.validation=false`) are recreated on every run and
-never reach the lake. The lake topic `ssk.smoke.lake.v1` and its Delta
-table are kept: deleting the table would break the cached table
-handle of `nisshi` until a restart. The Job `ssk-smoke-lake-check`
-(`lake-maint wait-commit --expect-absent`) waits up to 120 s, counted
-from its baseline (read before the produce; `smoke.sh` gives the Job
-150 s), for a new Delta WRITE commit and then checks that the raw
-topics have no Delta table. The schema guard creates
-`ssk.smoke.noschema.v1` without flag and schema, expects exit 4 with
-UNKNOWN_SERVER_ERROR and the `TopicWithoutSchema` line in the log of
-`nisshi-0`, then deletes it. A
-produce that answers REQUEST_TIMED_OUT or gets no answer in time is
-never retried; the queue count or the Delta commit decides. The Job
-`ssk-smoke-groups` removes the consumer groups `ssk-smoke-*` of the
-smoke receiver; a group still in use after 30 s is kept with a
-warning and removed by the next run. Flags: `--skip-lake` (skips the
-lake and the schema guard), `--keep` (leaves all objects, consumer
-groups included, for debugging). Any FAIL row makes the exit code 1.
+It prints one line per check, `OK` or `FAIL` with the time or the
+reason, and read-only diagnostics for a failed check; exit 0 when both
+pass, else 1. A run adds one record per smoke topic and one Delta row,
+changes no configuration and never retries a produce without a clear
+answer (it may still be stored; the later check decides).
 
 ## Accessing the Broker
 
-- Kafbat UI: `https://kafka.solace.lab` (read-only, no login)
-- kcat in the cluster (there is no Kafka path from the Mac):
+Kafka in the cluster: `ssk.ssk-solace-lab.svc.cluster.local:9092` or
+`10.43.0.92:9092`; from the Mac only through the Kafbat UI or the pods.
 
 ```bash
-kubectl -n ssk-solace-lab exec deploy/kcat -- kcat -b nisshi:9092 -L
+kubectl -n ssk-solace-lab exec deploy/kcat -- kcat -b ssk:9092 -L
 kubectl -n ssk-solace-lab exec deploy/kcat -- \
-  kcat -C -b nisshi:9092 -t ssk.smoke.lake.v1 -e
-```
-
-- Topics with the Nisshi CLI inside the broker pod (topic commands
-  default to `tcp://127.0.0.1:9092`; `cat produce` needs
-  `--broker tcp://127.0.0.1:9092`, it defaults to the advertised
-  address):
-
-```bash
-kubectl -n ssk-solace-lab exec nisshi-0 -- /nisshi topic list
-```
-
-- Delta tables with DuckDB on the Mac through a port-forward:
-
-```bash
+  kcat -C -b ssk:9092 -t smoke.lake.v1 -o beginning -e
+# the Nisshi CLI (cat produce needs --broker tcp://127.0.0.1:9092)
+kubectl -n ssk-solace-lab exec ssk-0 -- /nisshi topic list
+# the S3 API of RustFS at 127.0.0.1:19000 on the Mac, for DuckDB
 kubectl -n ssk-solace-lab port-forward --address 127.0.0.1 \
   svc/rustfs-svc 19000:9000
 ```
 
 ```sql
-CREATE SECRET lake (TYPE s3, KEY_ID '<RUSTFS_ACCESS_KEY>',
-  SECRET '<RUSTFS_SECRET_KEY>', ENDPOINT '127.0.0.1:19000',
+CREATE SECRET lake (TYPE s3, KEY_ID 'rustfsadmin',
+  SECRET 'rustfsadmin', ENDPOINT '127.0.0.1:19000',
   URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');
-SELECT * FROM delta_scan('s3://lake/nisshi.ssk.smoke.lake.v1');
+SELECT * FROM delta_scan('s3://lake/ssk.smoke.lake.v1');
 ```
 
-The DuckDB CLI records typed statements in `~/.duckdb_history`, keys
-included: put the `CREATE SECRET` statement in a file outside the
-repository (for example in your home directory, mode 600) and run it
-with `.read <file>`, or remove those lines from the history.
+Grafana: `https://monitoring.solace.lab/d/ssk` (dashboard "SSK": the
+broker metrics, plus the memory and restarts of pod `ssk-0`).
+Solace: PubSub+ Manager of solace-2 at `http://localhost:8090`, Message
+VPN `ssk`, with the admin login of the event mesh.
 
-- RustFS console: `https://lake.solace.lab/rustfs/console/` (the
-  RustFS keys from `.env`; the same host also answers S3 and admin
-  API calls signed with those keys)
-- Grafana: `https://monitoring.solace.lab`, folder `SSK`, dashboard
-  "SSK - Nisshi"
+## Lab-Only Trade-offs
 
-## Recovery
+- RustFS: the documented default login is the only credential, and
+  `https://lake.solace.lab` serves the console, the S3 API and the admin
+  API with it (RustFS 1.0.7 serves both APIs on the console listener).
+- Kafka: plaintext without authentication, in the cluster and from
+  solace-2; anyone who reaches the Kafbat UI can read messages.
+- LAN: Rancher Desktop forwards port 443 on all Mac interfaces, so
+  anyone on the LAN reaches both hosts, without a DNS entry (for
+  example `curl --resolve`); on a shared network turn on the macOS
+  firewall.
+- One broker replica, its Kafka log in a shared lab Postgres, and an
+  unreleased Nisshi main build that can change with every start.
 
-- After an event-mesh stop/start: run `./start.sh` again. When the
-  sender `to-nisshi` is gone from solace-1, the old Terraform state
-  is copied to `state-archive/` and the objects are created again.
-  When the demo is installed, run `./start.sh --with-demo` instead,
-  so its broker objects are restored as well (`start.sh` warns).
-- `start.sh` refuses to create a Solace object that already exists
-  in VPN `default` but is not in the SSK state under that name (the
-  provider would adopt and overwrite it); rename it in `names.yaml`.
-  Import it only when it is an SSK leftover (for example after a
-  lost state): `./stop.sh` deletes every object in the SSK state.
-- Postgres down means broker down: `nisshi-0` starts only when the
-  container `postgres` answers, and while it is down the Solace
-  bridge (the queues of the sender `to-nisshi` spool in VPN
-  `default`) and the lake stop too. After a Rancher Desktop restart:
-  start the compose containers by hand if needed
-  (`docker start solace-1 solace-2`); preflight starts `postgres`
-  itself. Then `./start.sh`; it restarts a `nisshi-0` that waits out
-  a CrashLoopBackOff instead of waiting for it.
-- Legacy two-role layout (`nisshi-lake` still deployed): preflight
-  fails; run `./stop.sh` (keeps the data) or `./stop.sh --purge`. The
-  revision guard refuses a deployment without revision (0.8.2): purge
-  first, or accept it with `--allow-nisshi-downgrade`.
-- `pin-images.sh` stops on a PostgreSQL schema mismatch between the
-  build and database `nisshi`: `./stop.sh --purge` (drops every Kafka
-  record), or keep the old pin.
-- `start.sh` and `stop.sh` stop with "cannot read the SSK Terraform
-  state" when `terraform/terraform.tfstate` cannot be read, or is
-  empty or missing while `terraform.tfstate.backup` lists objects (a
-  cut-off rewrite or a deleted file) or cannot be read itself.
-  Nothing is destroyed. Fix the permissions of the named file (or of
-  `terraform/`); or, when the backup (the state before the last
-  Terraform run) lists the SSK objects, move the damaged state into
-  `state-archive/` and copy the backup in its place; then re-run.
-  When neither file is usable, move both into `state-archive/` and
-  run `./start.sh`: the adoption guard (see above) stops at each SSK
-  object still on solace-1, which is then a leftover to import. Do
-  not run `./stop.sh` first: without a state it destroys nothing and
-  leaves those objects. `state-archive/` is gitignored (a state holds
-  the smoke password); create it with `mkdir -p -m 700 state-archive`
-  and give each file a dated name, for example
-  `state-archive/20261203T1200Z-damaged.tfstate`.
-- `NISSHI_VERSION` in an old `.env` stops every script: remove the
-  line (the build is pinned in `defaults.env`).
-- A produce that answers REQUEST_TIMED_OUT may still be stored (a
-  slow lake write, for example the first one after a restart): check
-  the Delta WRITE commit or the offsets, never retry blindly.
-- A StatefulSet rollout stuck behind a crashing `nisshi-0`: delete
-  the pod once (`kubectl -n ssk-solace-lab delete pod nisshi-0`),
-  gracefully, never with `--force`.
+## Troubleshooting
+
+Most messages name their fix; after it, re-run the script.
+
+- **"the latest main build cannot open the existing database ssk"**: a
+  newer `edge` build refuses the database of an older build (no in-place
+  migration), or the reverse after an upstream revert. The previous
+  build (that of the Ready `ssk-0`, else the one in the StatefulSet)
+  runs again with the data and the start exits 1; every later start
+  tries the new build again (the bridge pauses twice).
+  `./stop.sh && ./start.sh` moves on and deletes the data. Without a
+  previous build (for example after a Ctrl-C in step 7) the message ends
+  with "run ./stop.sh && ./start.sh (this deletes the data)" and `ssk-0`
+  stays down. When the way back fails, the message says so and names the
+  build in the StatefulSet: re-run `./start.sh` first, it brings the
+  previous build back with the data while the StatefulSet holds it.
+- **"the latest main build ... did not become Ready within 180 s"**: the
+  new `edge` build crashes, hangs or exceeds its memory limit (the
+  reason in brackets, the log above if the container wrote one). The
+  previous build runs again with the data and the start exits 1; every
+  later start tries the latest build again, until upstream publishes a
+  newer `edge` build.
+- **"cannot read the broker image"** (a first start, also after
+  `./stop.sh`) or the WARNING "could not check the latest main build"
+  (a running deployment keeps its build): the reason follows the image
+  name. For "access denied" an old ghcr.io login can be the cause:
+  `docker logout ghcr.io`, then re-run. The full error:
+  `docker buildx imagetools inspect ghcr.io/nisshi-io/solace-nisshi:edge`
+- **A preflight failure**: its `fix:` line names the action, for
+  example `docker login registry.solace.lab`, starting the event-mesh
+  brokers ([Lab Safety Rules](#lab-safety-rules)), freeing Kafka bridges
+  in other VPNs, or restarting Rancher Desktop for a clock that is off.
+- **No metrics in Grafana**: the event-mesh collector `otel-collector`
+  is stopped (also after a Rancher Desktop restart; the preflight warns).
+  SSK never starts it: `docker start otel-collector` (event-mesh side);
+  the metrics of the time without it are lost.
+- **"VPN ssk exists on solace-2, but the local Terraform state does not
+  hold it"**: run `./stop.sh` (it deletes VPN `ssk` through SEMP), then
+  `./start.sh`.
+- **solace-2 was recreated or VPN `ssk` is gone**: `./start.sh` alone
+  suffices; Terraform creates the missing objects again.
+- **"sts/ssk not ready after 180 s"** (with the reason, for example
+  `CrashLoopBackOff`, and the log above if there is one): most often the
+  container `postgres` is down, so `ssk-0` cannot start, and the bridge
+  and the lake stop. A re-run starts `postgres` and replaces a
+  crash-looping or stale `ssk-0`; by hand
+  `kubectl -n ssk-solace-lab delete pod ssk-0` (never `--force`). With
+  "container postgres does not answer" during an update, the message
+  names the build the StatefulSet holds now (the previous one, unless the
+  way back failed): `docker start postgres`, then re-run.
+- **"helm pull of the RustFS chart ... failed"** (the start stops) or the
+  WARNING **"could not download the RustFS chart"** (the deployed release
+  stays when it runs the chart version and the RustFS image of
+  `defaults.env`; changes to `helm/rustfs-values.yaml` are not applied):
+  `charts.rustfs.com` cannot be reached; re-run once it can.
+- **"lake-maint run lake-maint-start failed"** or **"... did not
+  finish"**: the deployment works, and the next scheduled run retries (a
+  run may take up to 900 s). The log, up to 1 h after the run ends:
+  `kubectl -n ssk-solace-lab logs job/lake-maint-start` (none after the
+  900 s limit: the Job controller deletes the pod, and
+  `kubectl -n ssk-solace-lab describe job lake-maint-start` shows
+  `DeadlineExceeded`); a table with `"status":"error"` names the error
+  there (`"conflict"`, a concurrent commit of the broker, only waits for
+  the next run).
+- **A produce answered REQUEST_TIMED_OUT** (in the smoke result also
+  "produce got no broker answer" or "produce did not finish"): the
+  record may still be stored (a slow lake write, for example the first
+  after a restart); check the Delta WRITE commit or the offsets.
+- **"kcat could not read it"** or **"the last kcat read failed"**: this
+  proves nothing about the record; check `deploy/kcat` and the
+  in-cluster DNS (in the smoke test only kcat uses the Service name
+  `ssk`; the produce uses `127.0.0.1` in `ssk-0`, solace-2 the
+  ClusterIP).
+- **A fresh kcat build fails**: Alpine no longer offers `KCAT_VERSION`;
+  set it in `defaults.env` to the release that the mirror offers.
 
 ## Lab Safety Rules
 
-- Never `docker container prune`, `volume prune` or `system prune`.
+- Never `docker container prune`, `volume prune`, `image prune` or
+  `system prune`, and never a registry garbage collect with
+  `--delete-untagged` (it destroys foreign multi-arch tags).
 - The compose project `postgres` only via `docker exec` and
   `docker start`; never `compose up`, `down` or a recreate.
-- Never recreate solace-1 or solace-2 or change their service
-  definitions in the compose file; never call
-  `event-mesh-deployment/start.sh` from here.
-- Namespaces `mi-solace-lab` and `sam-*` are never touched.
-- In VPN `default` only SSK objects from `names.yaml`; never VPN
-  attributes, the profiles and users `default` and `trace`,
-  telemetry, DMR or queue `q` on solace-2.
-- Never force-delete `nisshi-0`: a forced delete can run two writers
-  on the same Delta tables and PostgreSQL data.
+- Never recreate solace-1 or solace-2 or change their compose
+  definitions, and never call `event-mesh-deployment/start.sh` from
+  here; after a Rancher Desktop restart: `docker start solace-1 solace-2`.
+- From here only VPN `ssk` on solace-2 and the namespace
+  `ssk-solace-lab`; never the OTel collector of the event mesh.
+- Never force-delete `ssk-0`: two broker processes would write the
+  same Delta tables and PostgreSQL data.
 - Docker always with `DOCKER_HOST=unix://$HOME/.rd/docker.sock`.
-- SEMP credentials are read at runtime from the event-mesh tfvars,
-  never copied, printed or committed.
-- Generated secrets live only in gitignored files: `.env`, and for
-  `SSK_SMOKE_PASSWORD` also the Terraform state files
-  (`terraform/*.tfstate*`) and their copies in `state-archive/`. At
-  runtime they sit in the Secrets `rustfs-root` and `nisshi-pg`, in
-  the role `nisshi` of the lab Postgres and in the client username
-  `ssk-smoke` on solace-1. Never force-add these files.
 
 ## Directory Structure
 
 ```text
 ssk-deployment/
-  start.sh                  one click, idempotent
-  stop.sh                   teardown (--purge, --with-demo, --dry-run)
-  status.sh                 read-only status
-  preflight.sh              checks, called by start.sh
-  defaults.env              pins and tunables (tracked, no secrets)
-  .env.example              generated secrets and overrides
-  names.yaml                the SSK name list (cleanup scope)
-  scripts/
-    lib.sh                  shared helpers
-    pin-images.sh           Nisshi digest pin: mirror copy, revision/floor/schema guards
-    build-images.sh         build/push lake-maint and kcat
-    postgres-init.sh        database and role nisshi
-    hosts.sh                /etc/hosts line
-    smoke.sh                end-to-end smoke test
-    solace-cleanup.sh       runtime SEMP cleanup by name list
-  terraform/                SSK objects in VPN default (own state)
-  k8s/                      manifests, rendered into .rendered/k8s/
-    schemas/                JSON schemas of lake topics
-    dashboards/             Grafana dashboard
-    smoke/                  smoke Job templates (lake check, groups)
+  start.sh                  deploy everything (idempotent), smoke test
+  stop.sh                   remove everything start.sh created
+  defaults.env              versions and tunables (tracked, no secrets)
+  CLAUDE.md                 rules for changing the code
+  scripts/lib.sh            shared helpers, preflight, image copy
+  scripts/build-images.sh   build and push lake-maint and kcat
+  scripts/smoke.sh          end-to-end smoke test (also runs alone)
+  terraform/                VPN ssk on solace-2 (own root, local state)
+  k8s/                      manifests (rendered into a temp dir per run)
+  k8s/schemas/              JSON schemas of the lake topics
+  k8s/dashboards/           dashboard "SSK" (ssk.json), LICENSE, NOTICE
+  k8s/smoke/                smoke Job template (lake check)
   helm/rustfs-values.yaml   RustFS chart values
-  images/lake-maint/        own image: Delta maintenance, smoke helpers
+  images/lake-maint/        own image: Delta maintenance, commit watcher
   images/kcat/              own image: kcat toolbox
-  spikes/g0/                Gate 0 spike list
 ```
-
-Generated and gitignored: `.env`, `.rendered/` (rendered manifests,
-`images.env`, `built-images.env`), `.cache/` (RustFS chart,
-`nisshi.git`, `nisshi-pin-verified`; disposable), `state-archive/`,
-and in `terraform/` the state, its backup, `.terraform/` and the lock
-file.
-
-## Status
-
-First deployed 2026-12-02 with two Nisshi roles on release 0.8.2: a
-bridge broker `nisshi` on the S3 storage engine and a lake broker
-`nisshi-lake` on PostgreSQL. The same day the owner amended decisions
-D3, D7 and D8: the two-role lab was purged, and the folder switched to
-one broker on a digest-pinned main build.
-
-Measured on the first single-role run (2026-12-02, Rancher Desktop):
-
-- fresh `./start.sh` after the purge: 4 min 40 s; a second run
-  changed nothing (no pod restart, Terraform: no changes)
-- smoke: Solace to Kafka 0.8 to 1.0 s, Kafka to Solace 7.2 to 7.3 s,
-  new Delta WRITE commit after about 5 s (flush and commit in the
-  broker: 14 ms)
-- memory: `nisshi-0` 54 to 147 MiB (CPU at most 11m), Kafbat 362 to
-  518 MiB (limit 768Mi), RustFS 118 to 224 MiB, otel-collector 116
-  to 255 MiB (limit 256Mi; 97 MiB 17 h after a start, no restart)
-- the mirror copy keeps the digest of the pin; Kafbat v1.5.1 works
-  with the main build; one lake-maint run: 5 s
-- the first Prometheus scrape of a new ServiceMonitor comes about
-  3 min after the apply, so the dashboard is empty until then
-
-Demo-only values -- not for production: plaintext Kafka without
-authentication, Kafbat without login, the RustFS root keys as the
-only credential of every client and of the console, S3 and admin API
-at `lake.solace.lab`, one broker replica, an unreleased Nisshi main
-build pinned by digest.
 
 ## Attribution
 
-`k8s/dashboards/ssk-nisshi.json` is adapted from the upstream Nisshi
-dashboard `etc/grafana/dashboards/home.json` (repository
-`https://github.com/nisshi-io/nisshi`, revision 77c6ca2); its text
-panel lists the changes. Nisshi, Copyright 2024-2026 The Nisshi
-Authors. This product includes software developed by The Nisshi
-Authors (`https://github.com/nisshi-io/solace-nisshi`). Licensed under
-the Apache License, Version 2.0
-(`https://www.apache.org/licenses/LICENSE-2.0`).
+The broker is Nisshi, deployed as the unmodified upstream image
+`ghcr.io/nisshi-io/solace-nisshi` (it carries `/LICENSE`, `/NOTICE` and
+`/THIRD-PARTY-LICENSE.html`). `k8s/dashboards/ssk.json` is adapted from
+the upstream Nisshi dashboard `etc/grafana/dashboards/home.json`; its
+text panel lists the changes. Nisshi, Copyright 2024-2026 The Nisshi
+Authors (`https://github.com/nisshi-io/solace-nisshi`), licensed under
+the Apache License, Version 2.0: see `k8s/dashboards/LICENSE` and the
+upstream attribution in `k8s/dashboards/NOTICE`.

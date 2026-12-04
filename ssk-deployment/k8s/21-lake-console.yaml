@@ -1,16 +1,17 @@
-# RustFS console behind the lab ingress (owner decision 3):
+# RustFS console behind the lab ingress:
 #   https://lake.solace.lab/rustfs/console/
-# It shows the bucket lake (Delta tables of the broker nisshi).
-# Login with the RustFS root keys (RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY in
-# .env). The Ingress targets the console port 9001, but in RustFS 1.0.7 the
-# console listener is a second listener of the same full server: it also
-# serves the S3 API and the admin API, and the console SPA calls both on
-# its own origin. So https://lake.solace.lab exposes S3 and admin, guarded
-# only by the RustFS root keys, on Mac port 443 (Rancher Desktop forwards
-# it on all interfaces) -- a known lab trade-off. Do not path-restrict the
-# Ingress (it would break the console); a non-root RustFS user for the
-# console is a later hardening step. DuckDB and other S3 clients on the
-# Mac use the port-forward to 127.0.0.1:19000 (plain HTTP, no ingress).
+# It shows the bucket lake (the Delta tables of the broker ssk). Login:
+# the documented RustFS default rustfsadmin / rustfsadmin, from the
+# Secret rustfs-secret of the chart (RustFS has no switch to turn
+# authentication off; helm/rustfs-values.yaml). The Ingress targets the
+# console port 9001, but in RustFS 1.0.7 the console listener is a second
+# listener of the same full server: it also serves the S3 API and the
+# admin API, and the console SPA calls both on its own origin. So
+# https://lake.solace.lab exposes S3 and admin with that well-known login
+# on Mac port 443 (Rancher Desktop forwards it on all interfaces) -- a
+# known lab trade-off. Do not path-restrict the Ingress (it would break
+# the console). DuckDB and other S3 clients on the Mac use a port-forward
+# to 127.0.0.1:19000 (plain HTTP, no ingress).
 #
 # TLS follows the lab pattern (Kyverno cert-* policies): explicit
 # Certificate from ClusterIssuer solace-lab-ca-issuer, ECDSA 256 with

@@ -2,393 +2,630 @@
 set -euo pipefail
 
 # =============================================================
-# start.sh -- one-click SSK infrastructure: Nisshi (Kafka-API
-# broker) connected to the Solace event mesh. Idempotent; a re-run
-# is the recovery after an event-mesh restart, a Rancher Desktop
-# restart or a partial failure.
+# start.sh -- deploy the SSK infrastructure: one Nisshi broker
+# (Kafka API; its Kafka log in the lab PostgreSQL, a Delta lake on
+# RustFS) in namespace ssk-solace-lab, bridged to the Solace event
+# mesh through Message VPN ssk on solace-2.
 # =============================================================
-# Prerequisites: event-mesh-deployment running, solace-lab-
-# infrastructure installed (ingress, PKI, registry, Kyverno), lab
-# Postgres container `postgres`, docker login registry.solace.lab.
+# Every step is idempotent: a re-run on a healthy deployment changes
+# nothing (no pod restart) unless edge carries a new main revision, and
+# a re-run is also the recovery after a partial failure or a Rancher
+# Desktop restart. Every start deploys the latest published Nisshi main
+# build (ghcr.io tag edge), copied by digest into the lab registry and
+# deployed by digest. Upstream also rebuilds edge without a new main
+# commit (a new index digest): then the running copy stays.
 #
-# What it does:
-#   1. Environment: CLIs, .env (generated secrets), tunables,
-#      /etc/hosts line (added with sudo when run from a terminal)
-#   2. Preflight (preflight.sh; may docker start postgres)
-#   3. Images: Nisshi pin (pin-images.sh, mirror), own images, render
-#   4. Postgres database and role nisshi (docker exec)
-#   5. Namespace ssk-solace-lab, Secrets (rustfs-root, nisshi-pg),
-#      RBAC, lab-postgres, server-side admission dry run of
-#      everything else
-#   6. RustFS (Helm), bucket lake, console ingress
-#   7. OTel collector, ServiceMonitor, Grafana dashboard
-#   8. Broker nisshi (PostgreSQL engine + Delta lake, 10.43.0.92)
-#   9. Kafbat UI (one cluster, no login), kcat toolbox, lake-maint
-#      CronJob
-#  10. Solace objects in VPN default (own Terraform root)
-#  11. End-to-end smoke test (scripts/smoke.sh)
+# Prerequisites: the event mesh running (event-mesh-deployment);
+# solace-lab-infrastructure installed (ingress-nginx, cert-manager with
+# the lab CA, trust-manager, Kyverno, the lab registry); the lab
+# Postgres container `postgres`; `docker login registry.solace.lab`;
+# internet access to ghcr.io, Docker Hub, the RustFS chart repository,
+# the Terraform registry with GitHub releases (the solacebroker provider
+# at terraform init) and, when an own image is built, PyPI and the
+# Alpine package mirror.
 #
-#   ./start.sh                           # infrastructure + smoke test
-#   ./start.sh --with-demo               # plus ../ssk-mdm-demo/install.sh (after a green smoke test)
-#   ./start.sh --skip-smoke              # skip the end-to-end smoke test (not with --with-demo)
-#   ./start.sh --allow-nisshi-downgrade  # accept a Nisshi pin that does not descend from the deployed build
+# Steps:
+#    1. Environment: CLIs, kube context (pinned for the run),
+#       defaults.env and its tunables
+#    2. Preflight: read-only checks, each failure with its fix (it may
+#       docker start postgres and add the /etc/hosts line with sudo)
+#    3. Images: the broker image mirrored to registry.solace.lab/ssk/ssk
+#       (a rebuilt edge of the running revision keeps the running copy);
+#       lake-maint and kcat built when needed, pushed
+#    4. Namespace ssk-solace-lab, admission dry run of every manifest
+#    5. Postgres: Secret ssk-pg, database and role ssk
+#    6. RustFS (Helm chart, sha256 verified; a release that an
+#       interrupted run left pending is cleared first; without the chart
+#       download a deployed release of this chart version and RustFS
+#       image stays, with a WARNING), Service lab-postgres, bucket lake,
+#       lake console
+#    7. Broker ssk: StatefulSet ssk, pod ssk-0, Service 10.43.0.92:9092;
+#       when the new build refuses the database or does not become Ready,
+#       the build that served before runs again and start stops (exit 1)
+#    8. Smoke topics: smoke.in.v1 and smoke.out.v1 (raw), smoke.lake.v1
+#       (lake)
+#    9. Kafbat UI, kcat, lake-maint, Grafana dashboard SSK
+#   10. Solace: VPN ssk on solace-2 (Terraform), wait for the bridge
+#   11. Smoke test (scripts/smoke.sh)
+#   12. lake-maint: one run of the CronJob now (Job lake-maint-start); a
+#       failure is a WARNING
+#   13. Registry tidy: superseded tags of ssk/ssk, ssk/lake-maint and
+#       ssk/kcat
+#   14. Summary
+# Exit 0 when everything is deployed and the smoke test passed, else 1.
 #
-# Secrets and schemas reach the pod templates as content hashes
-# (annotations ssk.solace.lab/*-sha), so a changed value rolls its
-# consumers on any later run, also after a run that died half-way.
-# The Nisshi build is the digest pin in defaults.env (NISSHI_PIN_*);
-# the pod template carries its revision, which the revision guard of
-# scripts/pin-images.sh compares with the pin. A layout with the
-# retired second broker is refused by preflight (run ./stop.sh first).
+#   ./start.sh   # deploy or update everything, then run the smoke test
 # =============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib.sh
 . "$SCRIPT_DIR/scripts/lib.sh"
 
-WITH_DEMO=0
-SKIP_SMOKE=0
-PIN_ARGS=()
-while [ $# -gt 0 ]; do
+if [ $# -gt 0 ]; then
   case "$1" in
-    --with-demo) WITH_DEMO=1 ;;
-    --skip-smoke) SKIP_SMOKE=1 ;;
-    --allow-nisshi-downgrade) PIN_ARGS+=(--allow-nisshi-downgrade) ;;
     -h | --help) grep '^#   \./' "$0" | sed 's/^#   //'; exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    *) echo "Unknown argument: $1 (start.sh takes none)" >&2; exit 1 ;;
   esac
-  shift
-done
-# The demo is installed only after a green smoke test (contract with
-# ../ssk-mdm-demo), so the two flags exclude each other.
-if [ "$WITH_DEMO" = 1 ] && [ "$SKIP_SMOKE" = 1 ]; then
-  die "--with-demo installs the demo only after a green smoke test -- drop --skip-smoke."
 fi
 
-TOTAL=11
-R="$RENDER_DIR/k8s"
-SENDER_STATE="not checked"
-SMOKE_RC=0
-SMOKE_STATE="skipped (--skip-smoke)"
-DEMO_RC=0
-DEMO_STATE="not requested (--with-demo)"
-REBUILT=0    # 1 = sender missing on solace-1 although the state had objects
+TOTAL=14
+# The Kafka bridge on solace-2: the same literals as terraform/locals.tf.
+SENDER=to-ssk                  # Kafka sender: queue smoke -> smoke.out.v1
+SENDER_QUEUE=smoke
+RECEIVER=from-ssk              # Kafka receiver: smoke.in.v1 -> smoke/v1
+RECEIVER_TOPIC=smoke.in.v1
+R=""                           # manifests after render_all, $WORK/k8s
+T0=""
+LAKE_MAINT_TAG=""
+KCAT_TAG=""
+PREV_IMAGE=""                  # the build to go back to in step 7: a Ready
+PREV_REV=""                    # ssk-0's, else the template's; its revision
+LAKE_MAINT_JOB=lake-maint-start  # the lake-maint run of step 12
+LAKE_MAINT_STATE="not run"
 
-dry_run_check() {   # dry_run_check LABEL FILE -- server-side admission dry run
-  kubectl apply --dry-run=server --server-side --field-manager="$FIELD_MANAGER" \
-    --force-conflicts -f "$2" >"$WORK/dryrun.out" 2>&1 ||
-    { indent <"$WORK/dryrun.out"; die "admission dry run of $1 failed (see above)."; }
-  if grep -qi 'would violate PodSecurity' "$WORK/dryrun.out"; then
-    grep -i 'warning' "$WORK/dryrun.out" | indent || true
-    die "admission dry run of $1: Pod Security restricted would reject its pods (see above)."
-  fi
-  info "  $1: admitted"
+# --- 1. Environment -------------------------------------------------------------
+step_environment() {
+  work_init
+  lock_acquire
+  need_cmd docker kubectl helm jq curl shasum openssl envsubst terraform timeout python3
+  T0="$(now_ms)"
+  docker buildx version >/dev/null 2>&1 ||
+    die "docker buildx not found (the docker CLI plugin of Rancher Desktop; it copies the broker image)."
+  require_lab_context
+  load_defaults
+  validate_tunables
+  R="$WORK/k8s"
+  info "context $KCTX, namespace $NS"
 }
 
-# --- 1. Environment ---------------------------------------------------------------
-step "Environment"
-no_xtrace
-need_cmd kubectl helm terraform jq python3 openssl curl docker git envsubst shasum perl
-python3 -c 'import yaml' 2>/dev/null || die "python3 module yaml missing (pip3 install pyyaml)."
-work_init
-ensure_env
-validate_tunables
-check_fixed_names
-require_lab_context
-info "context $KCTX, namespace $NS"
-# The /etc/hosts line (open decision O11, changed 2026-12-02): added with
-# sudo when stdin and stdout are a terminal (sudo asks for the password),
-# else only printed as a WARNING. It never fails the run. hosts.sh needs
-# the terminal itself, so its output is not piped.
-if "$SSK_DIR/scripts/hosts.sh" --check; then
-  info "/etc/hosts maps $NISSHI_HOSTS"
-elif [ -t 0 ] && [ -t 1 ]; then
-  if ! "$SSK_DIR/scripts/hosts.sh" --apply --yes || ! "$SSK_DIR/scripts/hosts.sh" --check; then
-    warn "/etc/hosts line not added -- run: $HOSTS_ADD_CMD"
+# --- 3. Images ---------------------------------------------------------------------
+# built_tag NAME REF -> TAG of REF = <REGISTRY>/ssk/NAME:TAG@sha256:<64 hex>
+built_tag() {
+  local name="$1" ref="$2" tag
+  tag="${ref%@sha256:*}"
+  tag="${tag#"$REGISTRY/ssk/$name:"}"
+  case "$ref" in
+    "$REGISTRY/ssk/$name:"?*@sha256:*) ;;
+    *) die "build-images.sh wrote no image reference for $name (got '${ref:-nothing}')." ;;
+  esac
+  printf '%s' "$tag" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' &&
+    printf '%s' "${ref##*@sha256:}" | grep -Eq '^[0-9a-f]{64}$' ||
+    die "build-images.sh wrote an invalid image reference for $name: $ref"
+  printf '%s\n' "$tag"
+}
+
+step_images() {
+  local d line
+  resolve_ssk_image
+  d="${SSK_IMAGE#*@sha256:}"
+  info "broker: Nisshi main build ${SSK_REVISION:0:12} (index ${d:0:12}, created $SSK_IMAGE_CREATED)"
+  # build-images.sh is a child process with a WARN_LIST of its own: its
+  # warnings (an image of another CPU architecture than the node) come
+  # back through SSK_WARN_FILE and join the summary. It printed them
+  # already, so they are added here without warn.
+  : >"$WORK/child-warnings"
+  SSK_WARN_FILE="$WORK/child-warnings" "$SSK_DIR/scripts/build-images.sh" "$WORK/built-images.env" ||
+    die "scripts/build-images.sh failed (see above)."
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] || WARN_LIST="${WARN_LIST}   - ${line% }
+"
+  done <"$WORK/child-warnings"
+  # shellcheck source=/dev/null
+  . "$WORK/built-images.env"
+  LAKE_MAINT_TAG="$(built_tag lake-maint "${LAKE_MAINT_IMAGE:-}")" || exit 1
+  KCAT_TAG="$(built_tag kcat "${KCAT_IMAGE:-}")" || exit 1
+}
+
+# --- 4. Namespace --------------------------------------------------------------------
+# The hash of Secret ssk-pg exists only after step 5; the dry run does
+# not depend on it, so this render uses a placeholder and step 5 renders
+# again.
+step_namespace() {
+  local f
+  SSK_PG_SHA=pending
+  render_all
+  kapply "$R/00-namespace.yaml"
+  wait_ns_bootstrap
+  info "registry-pull-secret and solace-lab-ca-trust-bundle present"
+  # A Job is immutable: drop the finished bucket Job before its dry run.
+  kubectl -n "$NS" delete job rustfs-buckets --ignore-not-found --wait=true >/dev/null ||
+    die "could not delete the old Job rustfs-buckets."
+  info "admission dry run (Kyverno, Pod Security restricted):"
+  for f in "$R"/[0-9][0-9]-*.yaml; do
+    case "$(basename "$f")" in 00-*) continue ;; esac
+    dry_run_check "$(basename "$f")" "$f"
+  done
+}
+
+# --- 5. Postgres ----------------------------------------------------------------------
+# The password of role ssk lives only in Secret ssk-pg; its hash in the
+# broker's pod template rolls the pod when it changes.
+step_postgres() {
+  ensure_pg_secret
+  pg_ensure
+  SSK_PG_SHA="$(secret_sha ssk-pg)" || die "cannot read Secret ssk-pg to hash it."
+  printf '%s' "$SSK_PG_SHA" | grep -Eq '^[0-9a-f]{16}$' ||
+    die "the hash of Secret ssk-pg is not 16 hex characters."
+  render_all
+}
+
+# --- 6. RustFS ---------------------------------------------------------------------------
+# Status of the newest revision of release rustfs; empty when there is
+# none, or when the API did not answer (the upgrade then fails on its
+# own). helm history carries no manifest: helm status -o json and helm
+# get would carry the rendered Secret rustfs-secret.
+rustfs_status() {
+  local st
+  st="$(helm -n "$NS" history rustfs --max 1 -o json 2>/dev/null |
+    jq -r '.[-1].status // empty' 2>/dev/null)" || st=""
+  printf '%s' "$st"
+}
+
+# The same newest revision as "<status> <chart>", for example
+# "deployed rustfs-1.0.7"; empty as above.
+rustfs_release() {
+  local st
+  st="$(helm -n "$NS" history rustfs --max 1 -o json 2>/dev/null |
+    jq -r '.[-1] // empty | "\(.status) \(.chart)"' 2>/dev/null)" || st=""
+  printf '%s' "$st"
+}
+
+# A run that Helm could not finish (terminal closed, SIGKILL, API gone
+# when --wait ended, an interrupted stop.sh) leaves release rustfs
+# pending or uninstalling, and Helm then refuses every upgrade. This run
+# holds the SSK lock, so that state is stale unless a helm process still
+# works on the release. pending-upgrade and pending-rollback go back to
+# the newest revision that was deployed. pending-install, uninstalling
+# and a release that never deployed are uninstalled: the PVC rustfs-data
+# has resource-policy keep, so its data stays and the install adopts it.
+rustfs_unstick() {
+  local st rev=""
+  local cmd=()
+  st="$(rustfs_status)"
+  case "$st" in
+    pending-install | pending-upgrade | pending-rollback | uninstalling) ;;
+    *) return 0 ;;
+  esac
+  if pgrep -f 'helm .*(upgrade|install|rollback|uninstall) .*rustfs' >/dev/null 2>&1; then
+    die "Helm release rustfs is $st and a helm process still works on it -- wait until it ends, then re-run ./start.sh."
   fi
-else
-  warn "/etc/hosts does not map $NISSHI_HOSTS (no terminal for sudo) -- run: $HOSTS_ADD_CMD"
-fi
+  case "$st" in
+    pending-upgrade | pending-rollback)
+      rev="$(helm -n "$NS" history rustfs -o json 2>/dev/null |
+        jq -r '[.[] | select(.status == "deployed" or .status == "superseded") | .revision] | max // empty' \
+          2>/dev/null)" || rev=""
+      ;;
+  esac
+  if [ -n "$rev" ]; then
+    cmd=(rollback rustfs "$rev")
+    info "Helm release rustfs is $st (an interrupted run) -- rolling it back to revision $rev (the PVC rustfs-data stays)"
+  else
+    cmd=(uninstall rustfs)
+    info "Helm release rustfs is $st (an interrupted run) -- uninstalling it (the PVC rustfs-data stays; the install adopts it)"
+  fi
+  helm -n "$NS" "${cmd[@]}" --wait --timeout 5m >"$WORK/helm-unstick.log" 2>&1 ||
+    { tail -20 "$WORK/helm-unstick.log" | indent
+      die "helm ${cmd[*]} failed (see above). By hand: helm -n $NS ${cmd[*]} --wait (a release that never deployed: helm -n $NS uninstall rustfs --wait), then re-run ./start.sh."; }
+}
 
-# --- 2. Preflight -------------------------------------------------------------------
-step "Preflight"
-if ! "$SSK_DIR/preflight.sh" --from-start 2>&1 | indent; then
-  die "preflight NOT READY -- fix the [FAIL] items and re-run ./start.sh."
-fi
+# The chart is downloaded on every run into $WORK and must match
+# RUSTFS_CHART_SHA256. --repository-config names a file that does not
+# exist and is never created: Helm 4 would otherwise look up every
+# repository of the user's repositories.yaml in the empty
+# --repository-cache and fail. Helm deletes the temporary index of --repo
+# itself. The chart renders Secret rustfs-secret with the documented
+# default login (helm/rustfs-values.yaml). Offline (or with the chart
+# host down) a release that runs exactly this chart version and the
+# RustFS image of defaults.env (the bucket Job runs that image too) stays
+# as it is, with a WARNING, so that a re-run still reaches the later
+# steps; a first start needs the chart.
+step_rustfs() {
+  local tgz="$WORK/rustfs-$RUSTFS_CHART_VERSION.tgz" sum rc=0 why="" run_img
+  local helm_set=(
+    --set-string "image.rustfs.repository=$RUSTFS_IMAGE_REPO"
+    --set-string "image.rustfs.tag=$RUSTFS_IMAGE_TAG"
+    --set-string "image.initImage.repository=$BUSYBOX_IMAGE_REPO"
+    --set-string "image.initImage.tag=$BUSYBOX_IMAGE_TAG"
+  )
+  timeout --foreground -k 5 120 helm pull rustfs --repo "$RUSTFS_CHART_REPO" --version "$RUSTFS_CHART_VERSION" \
+    --repository-config "$WORK/helm-repositories.yaml" --repository-cache "$WORK/helm-cache" \
+    -d "$WORK" >/dev/null 2>"$WORK/helm-pull.err" || rc=$?
+  if [ "$rc" != 0 ]; then
+    indent <"$WORK/helm-pull.err"
+    [ "$rc" != 124 ] || why=" (no answer within 120 s)"
+    [ "$(rustfs_release)" = "deployed rustfs-$RUSTFS_CHART_VERSION" ] ||
+      die "helm pull of the RustFS chart $RUSTFS_CHART_VERSION from $RUSTFS_CHART_REPO failed$why."
+    run_img="$(kubectl -n "$NS" get deploy rustfs --request-timeout=10s \
+      -o jsonpath='{.spec.template.spec.containers[?(@.name=="rustfs")].image}' 2>/dev/null || true)"
+    [ "$run_img" = "$RUSTFS_IMAGE" ] ||
+      die "helm pull of the RustFS chart $RUSTFS_CHART_VERSION from $RUSTFS_CHART_REPO failed$why, and the deployed RustFS runs ${run_img:-an unreadable image}, not $RUSTFS_IMAGE (defaults.env): re-run once the chart host answers."
+    warn "could not download the RustFS chart $RUSTFS_CHART_VERSION from $RUSTFS_CHART_REPO$why -- keeping the deployed release rustfs; changes to helm/rustfs-values.yaml are not applied."
+  else
+    [ -f "$tgz" ] || die "helm pull wrote no rustfs-$RUSTFS_CHART_VERSION.tgz."
+    sum="$(shasum -a 256 "$tgz" | cut -d' ' -f1)"
+    [ "$sum" = "$RUSTFS_CHART_SHA256" ] ||
+      die "the RustFS chart $RUSTFS_CHART_VERSION has sha256 $sum; defaults.env expects $RUSTFS_CHART_SHA256 (RUSTFS_CHART_SHA256)."
+    info "RustFS chart $RUSTFS_CHART_VERSION downloaded, sha256 verified"
+    helm template rustfs "$tgz" -n "$NS" -f "$SSK_DIR/helm/rustfs-values.yaml" \
+      "${helm_set[@]}" --skip-tests >"$WORK/rustfs-chart.yaml" 2>"$WORK/helm-template.err" ||
+      { indent <"$WORK/helm-template.err"; die "helm template of the RustFS chart failed."; }
+    dry_run_check "RustFS chart" "$WORK/rustfs-chart.yaml"
+    rustfs_unstick
+    helm upgrade --install rustfs "$tgz" -n "$NS" -f "$SSK_DIR/helm/rustfs-values.yaml" \
+      "${helm_set[@]}" --wait --timeout 5m >"$WORK/helm.log" 2>&1 ||
+      { tail -20 "$WORK/helm.log" | indent; die "helm upgrade --install rustfs failed (see above)."; }
+    # NOTES are never printed (a chart may echo credentials there).
+    grep -E '^(STATUS|REVISION):' "$WORK/helm.log" | indent || true
+  fi
+  kapply "$R/10-lab-postgres.yaml"
+  kubectl -n "$NS" delete job rustfs-buckets --ignore-not-found --wait=true >/dev/null ||
+    die "could not delete the old Job rustfs-buckets."
+  kapply "$R/20-rustfs-buckets-job.yaml"
+  if wait_job rustfs-buckets 180; then
+    kubectl -n "$NS" logs job/rustfs-buckets --tail=10 2>/dev/null | indent || true
+    info "bucket lake: present"
+  else
+    kubectl -n "$NS" logs job/rustfs-buckets --tail=20 2>/dev/null | indent || true
+    die "bucket Job rustfs-buckets did not complete within 180 s (log above; kubectl -n $NS describe job rustfs-buckets)."
+  fi
+  kapply "$R/21-lake-console.yaml"
+}
 
-# --- 3. Images ------------------------------------------------------------------------
-step "Images"
-# Child scripts run through run_child: their warnings (the ghcr fallback
-# when the mirror push failed, an image of the wrong architecture) reach
-# the summary of this run. pin-images.sh writes .rendered/images.env
-# (NISSHI_CHANNEL, NISSHI_REVISION, NISSHI_DIGEST, NISSHI_MIRROR_DIGEST,
-# NISSHI_IMAGE, NISSHI_SOURCE).
-run_child "$SSK_DIR/scripts/pin-images.sh" ${PIN_ARGS[@]+"${PIN_ARGS[@]}"}
-# shellcheck source=/dev/null
-. "$RENDER_DIR/images.env"
-run_child "$SSK_DIR/scripts/build-images.sh"
-# shellcheck source=/dev/null
-. "$RENDER_DIR/built-images.env"
-render_all
-info "rendered $(find "$R" -name '*.yaml' | wc -l | tr -d ' ') manifests into .rendered/k8s"
+# --- 7. Broker ------------------------------------------------------------------------------
+# The build to go back to when the new build does not start
+# (broker_rollback). A Ready ssk-0 has opened database ssk (its listener
+# binds only after the schema check): its build. An absent or not-Ready
+# ssk-0 (after a Rancher Desktop restart it waits out its CrashLoopBackOff
+# until Postgres answers): the build in the StatefulSet template, which
+# the rollback proves, since it succeeds only once that build is Ready.
+prev_build_capture() {
+  local js img="" rev=""
+  PREV_IMAGE=""
+  PREV_REV=""
+  js="$(kubectl -n "$NS" get pod "$SSK_POD" --ignore-not-found -o json --request-timeout=10s 2>/dev/null || true)"
+  if [ -n "$js" ] && [ "$(jq -r '[.status.containerStatuses[]? | select(.name == "ssk") | .ready] | first // false' \
+    <<<"$js" 2>/dev/null || true)" = true ]; then
+    img="$(jq -r '.spec.containers[]? | select(.name == "ssk") | .image' <<<"$js" 2>/dev/null || true)"
+    rev="$(jq -r '.metadata.annotations["ssk.solace.lab/revision"] // empty' <<<"$js" 2>/dev/null || true)"
+  elif _running_ssk_image; then
+    img="$RUN_IMAGE"
+    rev="$RUN_REV"
+  fi
+  if [ -n "$img" ] && [ "$img" != "$SSK_IMAGE" ] && is_mirror_ref "$img" &&
+    printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+    PREV_IMAGE="$img"
+    PREV_REV="$rev"
+  fi
+}
 
-# --- 4. Postgres ------------------------------------------------------------------------
-step "Postgres database and role nisshi"
-run_child "$SSK_DIR/scripts/postgres-init.sh"
+# broker_rollback WHY [nowait] -- ssk-0 back to the build that served
+# before this start (PREV_IMAGE, PREV_REV), through the normal path:
+# render_all checks the image and the revision, kapply keeps the field
+# manager. The new pod is not Ready, and OrderedReady never replaces such a
+# pod: kick_stale_pod deletes it (gracefully). In a subshell, so that a die
+# in it ends only the rollback; 0 once the previous build is Ready again,
+# with nowait once it is back in the template.
+broker_rollback() {
+  info "build ${SSK_REVISION:0:12} $1 -- $SSK_POD goes back to the previous build ${PREV_REV:0:12}"
+  if (
+    SSK_IMAGE="$PREV_IMAGE"
+    SSK_REVISION="$PREV_REV"
+    render_all
+    kapply "$R/40-ssk.yaml"
+    kick_stale_pod "$SSK_STS" "$SSK_POD"
+    [ "${2:-}" != nowait ] || exit 0
+    kubectl -n "$NS" rollout status "sts/$SSK_STS" --timeout=180s >"$WORK/rollout-prev.out" 2>&1 ||
+      { indent <"$WORK/rollout-prev.out"; exit 1; }
+    indent <"$WORK/rollout-prev.out"
+  ); then
+    return 0
+  fi
+  info "the way back to the previous build ${PREV_REV:0:12} did not work (see above)"
+  return 1
+}
 
-# --- 5. Namespace and base -----------------------------------------------------------------
-step "Namespace, Secrets, RBAC, lab-postgres"
-kapply "$R/00-namespace.yaml"
-wait_ns_bootstrap
-info "registry-pull-secret and solace-lab-ca-trust-bundle present"
+# The build in the StatefulSet template (12 characters of its revision),
+# for the messages after a way back that did not work.
+template_build() {
+  if _running_ssk_image; then
+    printf '%s' "${RUN_REV:0:12}"
+  else
+    printf '(unreadable)'
+  fi
+}
 
-# A changed Secret rolls its consumers through the content-hash annotations
-# of their pod templates (render_all), not through a restart in this run.
-(umask 077 && printf 'RUSTFS_ACCESS_KEY=%s\nRUSTFS_SECRET_KEY=%s\n' \
-  "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" >"$WORK/rustfs-root.env")
-apply_secret rustfs-root "$WORK/rustfs-root.env"
-(umask 077 && printf 'password=%s\n' "$NISSHI_PG_PASSWORD" >"$WORK/nisshi-pg.env")
-apply_secret nisshi-pg "$WORK/nisshi-pg.env"
-rm -f "$WORK"/*.env
+# The last 30 log lines of ssk-0 (else of its previous container), then
+# die with the likely cause.
+broker_not_ready() {
+  local cur="$WORK/ssk-0.log" prev="$WORK/ssk-0.previous.log" new_rev="$SSK_REVISION" why schema=0
+  local seen="no container log yet"
+  kubectl -n "$NS" logs "$SSK_POD" -c ssk --tail=30 >"$cur" 2>/dev/null || true
+  kubectl -n "$NS" logs "$SSK_POD" -c ssk --previous --tail=30 >"$prev" 2>/dev/null || true
+  if grep -q . "$cur"; then
+    info "last 30 log lines of $SSK_POD:"
+    indent <"$cur"
+    seen="log above"
+  elif grep -q . "$prev"; then
+    info "last 30 log lines of the previous container of $SSK_POD:"
+    indent <"$prev"
+    seen="log above"
+  fi
+  # Why the container does not run (CrashLoopBackOff, ImagePullBackOff,
+  # OOMKilled, ...), read before a rollback replaces the pod.
+  why="$(kubectl -n "$NS" get pod "$SSK_POD" --request-timeout=10s \
+    -o jsonpath='{.status.containerStatuses[?(@.name=="ssk")].state.waiting.reason} {.status.containerStatuses[?(@.name=="ssk")].lastState.terminated.reason}' \
+    2>/dev/null || true)"
+  why="$(printf '%s' "$why" | tr -s ' ' | sed 's/^ //; s/ $//')"
+  # A main build without an in-place migration refuses a database that
+  # an older build created; an older build (edge after an upstream
+  # revert) refuses one that a newer build created.
+  if grep -qh 'records schema version' "$cur" "$prev"; then
+    schema=1
+  fi
+  # The build that served before this start runs again, and start stops
+  # here with both builds named: for a refused database, and for a new
+  # build that does not start at all (an unreleased main build can crash,
+  # hang or not fit in its memory limit). While Postgres does not answer,
+  # no build can start: the previous build then only goes back into the
+  # template (no wait), where the next start finds it (prev_build_capture),
+  # as after a way back that fails in its rollout wait. A way back whose
+  # render or apply fails leaves the new build in the template, as a Ctrl-C
+  # in the rollout wait does; the messages name the build it holds.
+  if [ -n "$PREV_IMAGE" ]; then
+    if ! { pg_running && pg_wait_ready; }; then
+      if broker_rollback "did not become Ready${why:+ ($why)} while Postgres does not answer" nowait; then
+        die "sts/$SSK_STS not ready after 180 s${why:+ ($why)} -- $seen; container $PG_CONTAINER does not answer. docker start $PG_CONTAINER, then re-run ./start.sh: the StatefulSet holds the previous build ${PREV_REV:0:12} again, and the start tries the latest main build ${new_rev:0:12} again."
+      fi
+      die "sts/$SSK_STS not ready after 180 s${why:+ ($why)} -- $seen; container $PG_CONTAINER does not answer, and the StatefulSet holds build $(template_build) (the way back did not work, see above). docker start $PG_CONTAINER, then re-run ./start.sh."
+    elif [ "$schema" = 1 ]; then
+      if broker_rollback "refuses database $PG_DB"; then
+        die "the latest main build cannot open the existing database $PG_DB: build ${new_rev:0:12} needs a fresh database (no in-place migration). $SSK_POD runs the previous build ${PREV_REV:0:12} again, with the data. ./stop.sh && ./start.sh moves to the new build and deletes the data; until then every start tries the new build again and stops here."
+      fi
+    elif broker_rollback "did not become Ready${why:+ ($why)}"; then
+      die "the latest main build ${new_rev:0:12} did not become Ready within 180 s${why:+ ($why)}; $seen. $SSK_POD runs the previous build ${PREV_REV:0:12} again, with the data. Every start tries the latest main build again and stops here until a newer edge build starts."
+    fi
+  fi
+  if [ "$schema" = 1 ]; then
+    [ -z "$PREV_IMAGE" ] ||
+      die "the latest main build cannot open the existing database $PG_DB, and the way back to the previous build ${PREV_REV:0:12} did not work (see above); the StatefulSet holds build $(template_build). Re-run ./start.sh first: it brings the previous build back with the data while the StatefulSet holds it. ./stop.sh && ./start.sh moves to the new build and deletes the data."
+    die "the latest main build cannot open the existing database $PG_DB: run ./stop.sh && ./start.sh (this deletes the data)."
+  fi
+  die "sts/$SSK_STS not ready after 180 s${why:+ ($why)} -- $seen; ssk-0 also needs Postgres (container $PG_CONTAINER, database $PG_DB). Log: kubectl -n $NS logs $SSK_POD -c ssk"
+}
 
-kapply "$R/05-rbac.yaml" "$R/10-lab-postgres.yaml"
+step_broker() {
+  prev_build_capture
+  # The projected /schema volume needs ConfigMap ssk-schemas (that source
+  # is not optional); a changed schema rolls the pod (schemas-sha).
+  cm_from_files ssk-schemas app.kubernetes.io/component=broker "$SSK_DIR"/k8s/schemas/*.json
+  kapply "$R/40-ssk.yaml"
+  # A crash-looping pod (Postgres was down) and a not-Ready pod of a
+  # superseded template would both hold the rollout up.
+  kick_crashloop app.kubernetes.io/name=ssk "sts/$SSK_STS"
+  kick_stale_pod "$SSK_STS" "$SSK_POD"
+  if ! kubectl -n "$NS" rollout status "sts/$SSK_STS" --timeout=180s >"$WORK/rollout-ssk.out" 2>&1; then
+    indent <"$WORK/rollout-ssk.out"
+    broker_not_ready
+  fi
+  indent <"$WORK/rollout-ssk.out"
+}
 
-# Jobs are immutable: drop the finished bucket Job before the dry run.
-kubectl -n "$NS" delete job rustfs-buckets --ignore-not-found --wait=true >/dev/null
-# PSA `enforce` rejects only Pods; for Deployments, StatefulSets, Jobs and
-# CronJobs the API answers success plus a "would violate PodSecurity"
-# warning (warn label), so dry_run_check also fails on that warning.
-info "admission dry run (Kyverno + Pod Security restricted):"
-for f in "$R"/[0-9][0-9]-*.yaml; do
-  case "$(basename "$f")" in 00-* | 05-* | 10-*) continue ;; esac
-  dry_run_check "$(basename "$f")" "$f"
-done
+# --- 8. Topics ----------------------------------------------------------------------------------
+step_topics() {
+  local t
+  for t in $SSK_TOPICS_RAW; do
+    ensure_topic "$t" raw
+  done
+  ensure_topic "$SSK_TOPIC_LAKE" lake
+}
 
-# --- 6. RustFS -------------------------------------------------------------------------------
-step "RustFS (S3 store) and bucket lake"
-# The verified chart is cached in .cache/ (gitignored), so a re-run
-# without internet (the documented recovery) still gets past this step.
-CACHE_DIR="$SSK_DIR/.cache"
-TGZ="$CACHE_DIR/rustfs-$RUSTFS_CHART_VERSION.tgz"
-chart_ok() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$RUSTFS_CHART_SHA256" ]; }
-if chart_ok "$TGZ"; then
-  info "RustFS chart $RUSTFS_CHART_VERSION from .cache/ (sha256 verified)"
-else
-  helm pull rustfs --repo "$RUSTFS_CHART_REPO" --version "$RUSTFS_CHART_VERSION" \
-    -d "$WORK" >/dev/null 2>"$WORK/helm-pull.err" ||
-    { indent <"$WORK/helm-pull.err"; die "helm pull of the RustFS chart $RUSTFS_CHART_VERSION failed and .cache/ holds no verified copy."; }
-  chart_ok "$WORK/rustfs-$RUSTFS_CHART_VERSION.tgz" ||
-    die "RustFS chart $RUSTFS_CHART_VERSION missing or its checksum differs from RUSTFS_CHART_SHA256 (defaults.env)."
-  mkdir -p "$CACHE_DIR"
-  chmod 700 "$CACHE_DIR"
-  mv "$WORK/rustfs-$RUSTFS_CHART_VERSION.tgz" "$TGZ"
-  chmod 600 "$TGZ"
-  info "RustFS chart $RUSTFS_CHART_VERSION pulled, verified and cached in .cache/"
-fi
-HELM_SET=(
-  --set-string "image.rustfs.repository=$RUSTFS_IMAGE_REPO"
-  --set-string "image.rustfs.tag=$RUSTFS_IMAGE_TAG"
-  --set-string "image.initImage.repository=$BUSYBOX_IMAGE_REPO"
-  --set-string "image.initImage.tag=$BUSYBOX_IMAGE_TAG"
-  # RustFS reads rustfs-root only at start: a key change rolls it.
-  --set-string "podAnnotations.ssk\.solace\.lab/rustfs-root-sha=$RUSTFS_ROOT_SHA"
-)
-helm template rustfs "$TGZ" -n "$NS" -f "$SSK_DIR/helm/rustfs-values.yaml" \
-  "${HELM_SET[@]}" --skip-tests >"$WORK/rustfs-rendered.yaml" 2>"$WORK/helm-template.err" ||
-  { indent <"$WORK/helm-template.err"; die "helm template of the RustFS chart failed."; }
-dry_run_check "RustFS chart" "$WORK/rustfs-rendered.yaml"
-helm upgrade --install rustfs "$TGZ" -n "$NS" \
-  -f "$SSK_DIR/helm/rustfs-values.yaml" \
-  "${HELM_SET[@]}" \
-  --wait --timeout 5m >"$WORK/helm.log" 2>&1 ||
-  { tail -20 "$WORK/helm.log" | indent; die "helm upgrade --install rustfs failed (see above)."; }
-# NOTES are not printed (a chart may echo credentials there).
-grep -E '^(STATUS|REVISION):' "$WORK/helm.log" | indent || true
-kubectl -n "$NS" delete job rustfs-buckets --ignore-not-found --wait=true >/dev/null
-kapply "$R/20-rustfs-buckets-job.yaml"
-if wait_job rustfs-buckets 180; then
-  kubectl -n "$NS" logs job/rustfs-buckets --tail=10 2>/dev/null | indent || true
-  info "bucket lake: present"
-else
-  kubectl -n "$NS" logs job/rustfs-buckets --tail=20 2>/dev/null | indent || true
-  die "bucket Job rustfs-buckets failed (log above; G0-03 fallback: curl --aws-sigv4 via port-forward)."
-fi
-kapply "$R/21-lake-console.yaml"
+# --- 9. Tools and UI ----------------------------------------------------------------------------
+step_tools() {
+  kapply "$R/50-kafka-ui.yaml" "$R/51-kcat.yaml" "$R/60-lake-maint.yaml"
+  # Picked up by the Grafana dashboard sidecar (label only, no folder).
+  cm_from_files dashboard-ssk "app.kubernetes.io/component=observability,grafana_dashboard=1" \
+    "$SSK_DIR/k8s/dashboards/ssk.json"
+  wait_rollout deploy/kafka-ui 240 || true
+  wait_rollout deploy/kcat 120 || true
+  if kubectl -n "$NS" wait --for=condition=Ready certificate/kafka-ui certificate/lake-console \
+    --timeout=120s >/dev/null 2>&1; then
+    info "certificates kafka-ui, lake-console: Ready"
+  else
+    warn "certificates kafka-ui / lake-console not Ready after 120 s (kubectl -n $NS describe certificate)."
+  fi
+}
 
-# --- 7. Observability ---------------------------------------------------------------------------
-step "Observability (OTel collector, dashboard)"
-kapply "$R/30-otel-collector.yaml"
-cm_from_files dashboard-ssk-nisshi \
-  "$PART_OF_LABEL,app.kubernetes.io/name=dashboard-ssk-nisshi,app.kubernetes.io/component=observability,grafana_dashboard=1" \
-  "grafana_folder=SSK" \
-  "$SSK_DIR/k8s/dashboards/ssk-nisshi.json"
-wait_rollout deploy/otel-collector 120 || true
-
-# --- 8. Broker ---------------------------------------------------------------------------------------
-step "Broker nisshi (PostgreSQL engine + Delta lake, $NISSHI_IP)"
-# The projected /schema volume needs ConfigMap nisshi-schemas (that source
-# is not optional), so it goes before the StatefulSet; a schema change
-# rolls the pod through the SCHEMAS_SHA annotation.
-cm_from_files nisshi-schemas \
-  "$PART_OF_LABEL,app.kubernetes.io/name=nisshi-schemas,app.kubernetes.io/component=broker" "" \
-  "$SSK_DIR"/k8s/schemas/*.json
-kapply "$R/41-nisshi.yaml"
-# After a Rancher Desktop or Mac restart Postgres stays down until
-# preflight starts it; the crash-looping pod would otherwise wait out up
-# to 5 min of back-off.
-kick_crashloop app.kubernetes.io/name=nisshi sts/nisshi
-kubectl -n "$NS" rollout status sts/nisshi --timeout=180s 2>&1 | indent ||
-  die "sts/nisshi not ready after 180 s -- it starts only when Postgres answers (container postgres, DB nisshi); log: kubectl -n $NS logs nisshi-0"
-
-# --- 9. Tools and UI ------------------------------------------------------------------------------------
-step "Kafbat UI, kcat, lake-maint"
-kapply "$R/50-kafka-ui.yaml" "$R/51-kcat.yaml" "$R/60-lake-maint.yaml"
-wait_rollout deploy/kafka-ui 240 || true
-wait_rollout deploy/kcat 60 || true
-if ! kubectl -n "$NS" wait --for=condition=Ready certificate/kafka-ui certificate/lake-console \
-  --timeout=120s >/dev/null 2>&1; then
-  warn "certificates kafka-ui / lake-console not Ready after 120 s (kubectl -n $NS describe certificate)."
-else
-  info "certificates kafka-ui, lake-console: Ready"
-fi
-
-# --- 10. Solace objects ------------------------------------------------------------------------------------
-step "Solace objects in VPN default (Terraform)"
-semp_creds
-SENDER="$(names_get solace.terraform.kafka_sender)"
-SE="$(urlenc "$SENDER")"
-TF_N="$(tf_state_count)" ||
-  die "the SSK Terraform state cannot be used (see the message above) -- fix the permissions of the file it names (or of terraform/); or, when terraform/terraform.tfstate.backup (the state before the last Terraform run) lists the SSK objects, move the damaged terraform.tfstate into state-archive/ (mkdir -p -m 700 state-archive; a dated file name) and copy the backup in its place; if neither file is usable, see README.md, Recovery; then re-run ./start.sh."
-if [ "$TF_N" -gt 0 ]; then
-  semp GET "/SEMP/v2/config/msgVpns/$VPN/kafkaSenders/$SE?select=kafkaSenderName"
+# --- 10. Solace -----------------------------------------------------------------------------------
+# Terraform would take over an existing VPN ssk, and ./stop.sh deletes
+# it: only a VPN that the local state holds is accepted (the preflight
+# checks the same; this is the last check before the apply).
+vpn_owner_check() {
+  semp GET "/SEMP/v2/config/msgVpns/$(urlenc "$VPN")?select=msgVpnName"
   semp_ok_or_die
   if semp_missing; then
-    mkdir -p "$SSK_DIR/state-archive"
-    chmod 700 "$SSK_DIR/state-archive"
-    ARCH="$SSK_DIR/state-archive/$(date -u +%Y%m%dT%H%M%SZ)-ssk.tfstate"
-    (umask 077 && cp "$SSK_DIR/terraform/terraform.tfstate" "$ARCH")
-    chmod 600 "$ARCH"
-    note "sender $SENDER missing on solace-1 (rebuilt?) -- state archived to state-archive/$(basename "$ARCH")."
-    REBUILT=1
+    info "VPN $VPN not on solace-2 yet -- Terraform creates it"
+    return 0
   fi
-fi
-tf_init
-# The provider creates with SEMP PUT (create-or-replace): an object of the
-# same name that is not in the SSK state would be adopted and overwritten,
-# and later destroyed by stop.sh. VPN default is shared, so refuse that.
-# The check compares address AND name: after a rename in names.yaml the
-# address is still in the state, but the new name is not, so it is checked.
-tf_state_names >"$WORK/tf-state.names"
-for pair in \
-  "solacebroker_msg_vpn_client_profile.ssk_client:clientProfiles:solace.terraform.client_profile" \
-  "solacebroker_msg_vpn_acl_profile.ssk_smoke:aclProfiles:solace.terraform.acl_profile" \
-  "solacebroker_msg_vpn_client_username.ssk_smoke:clientUsernames:solace.terraform.client_username" \
-  "solacebroker_msg_vpn_queue.dmq_bridge:queues:solace.terraform.dmq" \
-  "solacebroker_msg_vpn_kafka_sender.to_nisshi:kafkaSenders:solace.terraform.kafka_sender"; do
-  addr="${pair%%:*}"
-  rest="${pair#*:}"
-  coll="${rest%%:*}"
-  name="$(names_get "${rest#*:}")"
-  grep -qxF "$addr=$name" "$WORK/tf-state.names" && continue
-  semp GET "/SEMP/v2/config/msgVpns/$VPN/$coll/$(urlenc "$name")"
-  semp_ok_or_die
-  if [ "$SEMP_CODE" = 200 ]; then
-    die "$coll/$name already exists in VPN $VPN but is not in the SSK Terraform state -- terraform would adopt and overwrite it, and ./stop.sh would delete it. Rename it in names.yaml; import it (terraform import) only if it is an SSK leftover, for example after a lost state."
-  elif ! semp_missing; then
-    die "SEMP GET $coll/$name answered HTTP $SEMP_CODE: $(semp_err)"
-  fi
-done
-if ! tf apply -auto-approve -input=false -no-color >"$WORK/tf-apply.log" 2>&1; then
-  tail -30 "$WORK/tf-apply.log" | indent
-  die "terraform apply failed (see above; re-run ./start.sh)."
-fi
-grep -E '^(Apply complete|No changes)|: (Creation|Modifications|Destruction) complete' \
-  "$WORK/tf-apply.log" | indent || true
-TF_N="$(tf_state_count)" || die "terraform apply left an unreadable state (see above)."
-[ "$TF_N" -gt 0 ] || die "terraform apply left an empty state."
-SENDER_STATE="down"
-for i in $(seq 1 30); do
-  semp GET "/SEMP/v2/monitor/msgVpns/$VPN/kafkaSenders/$SE?select=up,failureReason,lastNotice"
-  if [ "$(printf '%s' "$SEMP_BODY" | jq -r '.data.up // false' 2>/dev/null)" = true ]; then
-    SENDER_STATE="up"
-    break
-  fi
-  [ "$i" = 30 ] || sleep 2
-done
-if [ "$SENDER_STATE" = up ]; then
-  info "Kafka sender $SENDER: up"
-else
-  REASON="$(printf '%s' "$SEMP_BODY" |
-    jq -r '(.data.failureReason // "") + " " + (.data.lastNotice // "")' 2>/dev/null || true)"
-  SENDER_STATE="down (${REASON:-unknown})"
-  warn "Kafka sender $SENDER not up after 60 s: ${REASON:-unknown}"
-fi
+  [ "$SEMP_CODE" = 200 ] || die "SEMP GET of VPN $VPN answered HTTP $SEMP_CODE: $(semp_err)"
+  tf_state_has solacebroker_msg_vpn.ssk ||
+    die "VPN $VPN exists on solace-2, but the local Terraform state does not hold it -- run ./stop.sh first; it deletes VPN $VPN."
+}
 
-# --- 11. Smoke test --------------------------------------------------------------------------------------------
-step "Smoke test"
-if [ "$SKIP_SMOKE" = 0 ]; then
-  W0="$WARN_LIST"
-  if run_child "$SSK_DIR/scripts/smoke.sh"; then
-    SMOKE_STATE="passed"
-    [ "$WARN_LIST" = "$W0" ] || SMOKE_STATE="passed with warnings"
-  else
-    SMOKE_RC=1
-    SMOKE_STATE="FAILED"
-    warn "smoke test failed -- after a fix: ./scripts/smoke.sh"
-  fi
-else
-  info "skipped (--skip-smoke)"
-fi
-if [ "$WITH_DEMO" = 1 ]; then
-  if [ "$SMOKE_RC" != 0 ]; then
-    DEMO_STATE="not installed (smoke test failed)"
-    warn "demo not installed: the smoke test failed -- fix it, then ./start.sh --with-demo"
-  elif [ ! -x "$DEMO_DIR/install.sh" ]; then
-    with_demo_hook install
-    DEMO_STATE="not there yet (../ssk-mdm-demo)"
-  elif with_demo_hook install; then
-    DEMO_STATE="installed"
-  else
-    DEMO_RC=1
-    DEMO_STATE="FAILED"
-    warn "demo install failed -- after a fix: ../ssk-mdm-demo/install.sh (or ./start.sh --with-demo)"
-  fi
-elif demo_installed; then
-  DEMO_STATE="installed, not refreshed"
-  if [ "$REBUILT" = 1 ]; then
-    warn "solace-1 was rebuilt and the demo is installed -- run ./start.sh --with-demo to restore its broker objects"
-  else
-    warn "the demo is installed -- run ./start.sh --with-demo to restore or refresh its broker objects"
-  fi
-fi
+# The four bridge objects as "label|monitor path", one per line.
+bridge_objects() {
+  local v s r
+  v="/SEMP/v2/monitor/msgVpns/$(urlenc "$VPN")"
+  s="$v/kafkaSenders/$(urlenc "$SENDER")"
+  r="$v/kafkaReceivers/$(urlenc "$RECEIVER")"
+  printf '%s\n' \
+    "Kafka sender $SENDER|$s" \
+    "queue binding $SENDER_QUEUE of $SENDER|$s/queueBindings/$(urlenc "$SENDER_QUEUE")" \
+    "Kafka receiver $RECEIVER|$r" \
+    "topic binding $RECEIVER_TOPIC of $RECEIVER|$r/topicBindings/$(urlenc "$RECEIVER_TOPIC")"
+}
 
-# --- Summary ------------------------------------------------------------------------------------------------------
-row() { printf "   %-30s %s\n" "$1" "$2"; }
-echo "== Endpoints"
-row "Kafbat UI" "https://kafka.solace.lab (read-only, no login)"
-row "RustFS console" "https://lake.solace.lab/rustfs/console/ (keys: RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY in .env)"
-row "Grafana" "https://monitoring.solace.lab (folder SSK)"
-row "Kafka (in cluster)" "$NISSHI_BOOTSTRAP  nisshi.$NS.svc.cluster.local:9092"
-row "Postgres (in cluster)" "lab-postgres.$NS.svc.cluster.local:5432, DB nisshi (Kafka log + lake writer)"
-row "kcat" "kubectl -n $NS exec deploy/kcat -- kcat -b nisshi:9092 -L"
-row "S3 for DuckDB on the Mac" "kubectl -n $NS port-forward --address 127.0.0.1 svc/rustfs-svc 19000:9000"
-echo "== Versions"
-# The binary of a main build reports 0.8.2: the build is identified by
-# channel, revision and index digest (.rendered/images.env).
-DIGEST_HEX="${NISSHI_DIGEST:-}"
-DIGEST_HEX="${DIGEST_HEX#sha256:}"
-row "Nisshi" "${NISSHI_CHANNEL:-?} rev ${NISSHI_REVISION:0:12} ${DIGEST_HEX:0:12} (${NISSHI_SOURCE:-?})"
-row "Solace Kafka sender" "$SENDER ($SENDER_STATE)"
-row "Smoke test" "$SMOKE_STATE"
-row "Demo (ssk-mdm-demo)" "$DEMO_STATE"
-echo "== /etc/hosts"
-"$SSK_DIR/scripts/hosts.sh" --print
-if [ -n "$WARN_LIST" ]; then
-  echo "SSK infrastructure deployed with warnings:"
-  printf '%s' "$WARN_LIST"
-  echo "   Follow-up: fix the items above, then re-run ./start.sh (status: ./status.sh)."
-else
-  echo "SSK infrastructure deployment complete."
-fi
-[ "$DEMO_RC" -le "$SMOKE_RC" ] || SMOKE_RC=$DEMO_RC
-exit "$SMOKE_RC"
+bridge_down() {   # -> the lines of $WORK/bridge.txt whose object is not up
+  local label path
+  while IFS='|' read -r label path <&3; do
+    semp GET "$path?select=up,failureReason"
+    semp_ok_or_die
+    [ "$(printf '%s' "$SEMP_BODY" | jq -r '.data.up // false' 2>/dev/null || true)" = true ] ||
+      printf '%s|%s\n' "$label" "$path"
+  done 3<"$WORK/bridge.txt"
+}
+
+wait_bridge() {   # up to 60 s; on timeout the failureReason of each object, then die
+  local i down label path why
+  bridge_objects >"$WORK/bridge.txt"
+  for i in $(seq 1 30); do
+    down="$(bridge_down)" || exit 1
+    if [ -z "$down" ]; then
+      info "Kafka sender $SENDER, receiver $RECEIVER and their bindings: up"
+      return 0
+    fi
+    [ "$i" = 30 ] || sleep 2
+  done
+  printf '%s\n' "$down" >"$WORK/bridge-down.txt"
+  while IFS='|' read -r label path <&3; do
+    semp GET "$path?select=up,failureReason"
+    if semp_missing; then
+      why="missing on solace-2"
+    else
+      why="$(printf '%s' "$SEMP_BODY" | jq -r '.data.failureReason // empty' 2>/dev/null || true)"
+    fi
+    info "$label: not up -- ${why:-no failure reason (HTTP $SEMP_CODE)}"
+  done 3<"$WORK/bridge-down.txt"
+  die "the Kafka bridge of VPN $VPN is not up after 60 s (reasons above). Sender $SENDER connects to $SSK_BOOTSTRAP: check pod $SSK_POD (kubectl -n $NS get pod $SSK_POD), then re-run ./start.sh."
+}
+
+step_solace() {
+  semp_creds
+  vpn_owner_check
+  tf_init
+  if ! tf apply -auto-approve -input=false -no-color >"$WORK/tf-apply.log" 2>&1; then
+    tail -30 "$WORK/tf-apply.log" | indent
+    die "terraform apply failed (see above); re-run ./start.sh."
+  fi
+  grep -E '^(Apply complete|No changes)|: (Creation|Modifications|Destruction) complete' \
+    "$WORK/tf-apply.log" | indent || true
+  tf_state_has solacebroker_msg_vpn.ssk || die "terraform apply left no VPN $VPN in the state."
+  wait_bridge
+}
+
+# --- 11. Smoke test --------------------------------------------------------------------------------
+step_smoke() {
+  "$SSK_DIR/scripts/smoke.sh" ||
+    die "smoke test failed -- see its diagnostics above; after a fix, re-run ./start.sh (or ./scripts/smoke.sh alone)."
+}
+
+# --- 12. lake-maint run -----------------------------------------------------------------------------
+# lake-maint is a CronJob: it has a pod only while a run lasts (seconds,
+# at every LAKE_MAINT_SCHEDULE, UTC), and a new CronJob first runs at the
+# next scheduled time. One run now, after the smoke test wrote the lake
+# table, shows that the maintenance works. The Job is replaced on every
+# start (a second create would hit AlreadyExists); it inherits labels and
+# TTL from the CronJob and goes with the namespace. The old one goes
+# first with its pod (foreground), so two runs never overlap here. A
+# failure is a WARNING: the deployment works, the next scheduled run
+# retries.
+step_lake_maint() {
+  local tables
+  kubectl -n "$NS" delete job "$LAKE_MAINT_JOB" --ignore-not-found --cascade=foreground \
+    --wait=true --timeout=60s >/dev/null 2>&1 || true
+  if ! kubectl -n "$NS" create job "$LAKE_MAINT_JOB" --from=cronjob/lake-maint \
+    --field-manager="$FIELD_MANAGER" >"$WORK/lake-maint.out" 2>&1; then
+    indent <"$WORK/lake-maint.out"
+    warn "could not create Job $LAKE_MAINT_JOB from CronJob lake-maint (see above); its first run is the next scheduled one."
+    return 0
+  fi
+  if wait_job "$LAKE_MAINT_JOB" 300; then
+    kubectl -n "$NS" logs "job/$LAKE_MAINT_JOB" --tail=20 >"$WORK/lake-maint.log" 2>/dev/null || true
+    # The last line of a run: {"event":"done","status":...,"tables":{"ok":1}}
+    tables="$(jq -rR 'fromjson? | objects | select(.event == "done") | (.tables // {}) | to_entries
+      | map("\(.value) \(.key)") | join(", ")' "$WORK/lake-maint.log" 2>/dev/null | tail -1 || true)"
+    LAKE_MAINT_STATE="ok${tables:+ (tables: $tables)}"
+    info "Job $LAKE_MAINT_JOB: complete${tables:+ (tables: $tables)}"
+  else
+    kubectl -n "$NS" logs "job/$LAKE_MAINT_JOB" --tail=20 2>/dev/null | indent || true
+    # wait_job does not tell a failed run from a slow one; the Job does.
+    if [ "$(kubectl -n "$NS" get job "$LAKE_MAINT_JOB" --request-timeout=10s \
+      -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)" = True ]; then
+      LAKE_MAINT_STATE="failed"
+      warn "lake-maint run $LAKE_MAINT_JOB failed (log above; kubectl -n $NS describe job $LAKE_MAINT_JOB); the next scheduled run retries."
+    else
+      LAKE_MAINT_STATE="still running after 300 s"
+      warn "lake-maint run $LAKE_MAINT_JOB did not finish within 300 s; it goes on in the cluster (kubectl -n $NS logs -f job/$LAKE_MAINT_JOB)."
+    fi
+  fi
+}
+
+# --- 13. Registry tidy ------------------------------------------------------------------------------
+# Only after a passed smoke test: every other tag of the three repos goes
+# (a failure is a WARNING; the deployment stays as it is).
+step_registry_tidy() {
+  registry_purge "${SSK_MIRROR_REPO#"$REGISTRY/"}" "$SSK_IMAGE_TAG" || true
+  registry_purge ssk/lake-maint "$LAKE_MAINT_TAG" || true
+  registry_purge ssk/kcat "$KCAT_TAG" || true
+}
+
+# --- 14. Summary ---------------------------------------------------------------------------------------
+row() { printf '   %-20s %s\n' "$1" "$2"; }
+
+step_summary() {
+  local d="${SSK_IMAGE#*@sha256:}"
+  row "Broker" "Nisshi main build ${SSK_REVISION:0:12} (index ${d:0:12}, created $SSK_IMAGE_CREATED)"
+  row "Broker image" "$SSK_MIRROR_REPO:$SSK_IMAGE_TAG (deployed by digest)"
+  row "Kafka (in cluster)" "$SSK_DNS_BOOTSTRAP or $SSK_BOOTSTRAP (plaintext, no auth)"
+  row "Kafbat UI" "https://kafka.solace.lab (read-only, no login)"
+  row "Lake console" "https://lake.solace.lab/rustfs/console/ (login rustfsadmin / rustfsadmin)"
+  row "Solace" "solace-2, VPN $VPN: Kafka sender $SENDER, Kafka receiver $RECEIVER"
+  row "Grafana" "dashboard SSK"
+  row "lake-maint" "CronJob, schedule $LAKE_MAINT_SCHEDULE (UTC); run at start: $LAKE_MAINT_STATE"
+  row "Metrics collector" "$OTEL_CONTAINER: $COLLECTOR_STATE"
+  row "/etc/hosts" "$HOSTS_STATE"
+  row "Elapsed" "$(elapsed_since "$T0") s"
+  if [ -n "$WARN_LIST" ]; then
+    echo "SSK infrastructure deployed, smoke test passed, with warnings:"
+    printf '%s' "$WARN_LIST"
+  else
+    echo "SSK infrastructure deployed, smoke test passed."
+  fi
+}
+
+# --- Main ------------------------------------------------------------------------------------------------
+no_xtrace
+step "Environment";                         step_environment
+step "Preflight";                           preflight
+step "Images";                              step_images
+step "Namespace $NS";                       step_namespace
+step "Postgres: database and role $PG_DB";  step_postgres
+step "RustFS and bucket lake";              step_rustfs
+step "Broker $SSK_STS ($SSK_BOOTSTRAP)";    step_broker
+step "Smoke topics";                        step_topics
+step "Kafbat UI, kcat, lake-maint, dashboard"; step_tools
+step "Solace: VPN $VPN on solace-2";        step_solace
+step "Smoke test";                          step_smoke
+step "lake-maint: one run now (Job $LAKE_MAINT_JOB)"; step_lake_maint
+step "Registry tidy";                       step_registry_tidy
+step "Summary";                             step_summary
+exit 0

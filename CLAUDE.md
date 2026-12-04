@@ -6,8 +6,8 @@ This repository contains deployment artifacts for a comprehensive
 Solace demo environment. It includes a two-broker Solace Event
 Mesh with distributed tracing and Event Portal integration, a
 Solace Agent Mesh deployment on Kubernetes, and SSK: a Nisshi
-Kafka-API broker on Kubernetes, bridged to solace-1
-(`ssk-deployment/`).
+Kafka-API broker on Kubernetes, bridged to solace-2 through its own
+Message VPN `ssk` (`ssk-deployment/`).
 
 The Agent Mesh split: `agent-mesh-deployment/` is pure SAM
 INFRASTRUCTURE (platform, RBAC, models, developer-mcp
@@ -82,14 +82,13 @@ delivery package; `.env` points at the local copies
 ```bash
 cd ssk-deployment
 docker login registry.solace.lab   # once (start.sh pushes images)
-./start.sh    # broker nisshi, Solace objects in VPN default, smoke
+./start.sh    # latest Nisshi main build, VPN ssk on solace-2, smoke
               # test; adds the /etc/hosts line with sudo (terminal)
-./status.sh   # read-only status (exit 0 = core healthy)
-./stop.sh     # teardown, keeps the data (--purge removes it too)
+./stop.sh     # removes everything start.sh created, data included
 ```
 
-Details: `ssk-deployment/README.md`; owner decisions, topic
-contract and pitfalls: `ssk-deployment/CLAUDE.md`.
+Details: `ssk-deployment/README.md`; fixed names, upstream
+identifiers, conventions and pitfalls: `ssk-deployment/CLAUDE.md`.
 
 ## Terraform Conventions (event-mesh-deployment)
 
@@ -127,10 +126,14 @@ contract and pitfalls: `ssk-deployment/CLAUDE.md`.
   secret, LLM API key) live in `.env` (gitignored) and are
   injected at deploy time. Never add real production
   credentials to `local-k8s-values.yaml`.
-- SSK: generated secrets (RustFS keys, Postgres and smoke
-  passwords) live in `ssk-deployment/.env` (gitignored, written by
-  `start.sh`); the smoke password is also in the gitignored
-  Terraform state and `state-archive/`.
+- SSK: the only generated secret, the Postgres password of the role
+  `ssk`, lives only in the Kubernetes Secret `ssk-pg` (namespace
+  `ssk-solace-lab`; created by `start.sh`, deleted with the namespace
+  by `stop.sh`). RustFS uses its documented default login
+  `rustfsadmin` / `rustfsadmin` (lab only). No secret file is written
+  in `ssk-deployment/` (the Terraform state holds none); the SEMP
+  login of solace-2 is read at runtime from the event-mesh tfvars and
+  never copied or printed.
 
 ## Subprojects with their own CLAUDE.md
 
@@ -142,9 +145,9 @@ inside one of these subdirs, prefer the per-project guide:
   OpenMetadata ingestion connector + bridge. Status grid, wave plan,
   and pickup checklist for cross-session continuation.
 - `ssk-deployment/CLAUDE.md` -- SSK infrastructure: one Nisshi broker
-  (Kafka API; PostgreSQL engine plus Delta lake on RustFS) at the
-  event mesh. Owner decisions, fixed names, topic contract, known
-  facts and the Gate 0 status.
+  (Kafka API; PostgreSQL engine plus Delta lake on RustFS) and the
+  Message VPN `ssk` on solace-2. Fixed names, upstream identifiers,
+  conventions, known facts and pitfalls.
 
 ## Writing Documentation
 

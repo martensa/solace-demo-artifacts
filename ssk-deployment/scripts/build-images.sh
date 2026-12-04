@@ -2,19 +2,30 @@
 set -euo pipefail
 
 # =============================================================
-# build-images.sh -- build and push the own images (lake-maint,
-# kcat) to registry.solace.lab/ssk/ and pin them by digest.
+# build-images.sh -- build the own images lake-maint and kcat, push
+# them to registry.solace.lab/ssk/ and write their references
+# (repo:tag@digest) to OUTFILE.
 # =============================================================
-# Tag = <version>-<srchash>; srchash = first 12 hex of a sha256 over
-# the sorted files of images/<name>/ plus the build arguments, so a
-# changed base image pin also yields a new tag. An existing local
-# image with that tag is not rebuilt. Push on every run (cheap; keeps
-# the registry copy dependable when kubelet GC drops the node copy).
-# Base images are pinned by digest: docker build uses the local copy
-# and fetches a missing one from Docker Hub (no separate docker pull).
-# Writes .rendered/built-images.env (LAKE_MAINT_IMAGE, KCAT_IMAGE).
+# Tag = <version>-<srchash>; srchash = the first 12 hex of a sha256
+# over the sorted files of images/<name>/ plus the build arguments, so
+# a changed base image reference also gives a new tag. An image with
+# that tag is reused, from the local store or else from the lab
+# registry (no rebuild, which needs PyPI and the Alpine mirror); only a
+# missing one is built. Push on every run (cheap; keeps the registry
+# copy dependable when kubelet image GC drops the node copy). Base
+# images are referenced by digest: docker build uses the local copy and
+# fetches a missing one from Docker Hub.
+# Pull and build name the platform of the cluster node (linux/<arch>,
+# when the API answers), so DOCKER_DEFAULT_PLATFORM cannot make an image
+# of another architecture. A local image of another architecture that
+# is reused gives a WARNING; run by start.sh (SSK_WARN_FILE), it also
+# reaches the start summary.
+# OUTFILE gets two lines (not secret):
+#   LAKE_MAINT_IMAGE=registry.solace.lab/ssk/lake-maint:<tag>@sha256:...
+#   KCAT_IMAGE=registry.solace.lab/ssk/kcat:<tag>@sha256:...
+# start.sh passes a file in its temp dir and sources it.
 #
-#   ./scripts/build-images.sh   # build if needed, push, pin
+#   ./scripts/build-images.sh OUTFILE   # build if needed, push, write OUTFILE
 # =============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,18 +33,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
 
 case "${1:-}" in
-  "") ;;
   -h | --help) grep '^#   \./' "$0" | sed 's/^#   //'; exit 0 ;;
-  *) echo "Unknown argument: $1" >&2; exit 1 ;;
+  "" | -*) echo "Usage: ./scripts/build-images.sh OUTFILE" >&2; exit 1 ;;
 esac
+OUTFILE="$1"
+[ $# = 1 ] || { echo "Usage: ./scripts/build-images.sh OUTFILE" >&2; exit 1; }
 
 no_xtrace
-load_env
+need_cmd docker python3
+load_defaults
 work_init
 docker_ok
+# The images must run on the cluster node (arm64 on Rancher Desktop
+# here); unknown when the API cannot be asked, then not checked.
+NODE_ARCH="$(node_arch 2>/dev/null || true)"
 
 srchash() {   # srchash DIR BUILDARG... -> 12 hex
-  python3 - "$@" <<'PY'
+  python3 -I - "$@" <<'PY'
 import hashlib, os, sys
 root = sys.argv[1]
 h = hashlib.sha256()
@@ -55,8 +71,9 @@ print(h.hexdigest()[:12])
 PY
 }
 
-build_push() {   # build_push NAME VERSION BUILDARG=VALUE... -> PINNED
+build_push() {   # build_push NAME VERSION BUILDARG=VALUE... -> REF (repo:tag@digest)
   local name="$1" ver="$2" dir repo tag hash arch log digest a
+  local bargs=() plat=()
   shift 2
   dir="$SSK_DIR/images/$name"
   [ -f "$dir/Dockerfile" ] || die "images/$name/Dockerfile missing."
@@ -64,23 +81,23 @@ build_push() {   # build_push NAME VERSION BUILDARG=VALUE... -> PINNED
   hash="$(srchash "$dir" "$@")"
   tag="$ver-$hash"
   log="$WORK/build-$name.log"
+  [ -z "$NODE_ARCH" ] || plat=(--platform "linux/$NODE_ARCH")
   if docker image inspect "$repo:$tag" >/dev/null 2>&1; then
     info "$name: $repo:$tag present locally"
-  elif docker pull "$repo:$tag" >"$log" 2>&1; then
-    # Same <version>-<srchash> tag in the lab registry: identical sources, so
-    # no rebuild (which needs PyPI / the Alpine mirror, i.e. the internet).
+  elif docker pull ${plat[@]+"${plat[@]}"} "$repo:$tag" >"$log" 2>&1; then
     info "$name: $repo:$tag pulled from $REGISTRY"
   else
     info "$name: building $repo:$tag"
-    local bargs=()
     for a in "$@"; do bargs+=(--build-arg "$a"); done
-    if ! docker build "${bargs[@]}" -t "$repo:$tag" "$dir" >"$log" 2>&1; then
+    if ! docker build ${plat[@]+"${plat[@]}"} ${bargs[@]+"${bargs[@]}"} -t "$repo:$tag" "$dir" >"$log" 2>&1; then
       tail -30 "$log" | indent
       die "docker build of $name failed (log above)."
     fi
   fi
   arch="$(docker image inspect -f '{{.Architecture}}' "$repo:$tag" 2>/dev/null || true)"
-  [ "$arch" = arm64 ] || warn "$repo:$tag is '$arch', the lab node is arm64."
+  if [ -n "$NODE_ARCH" ] && [ "$arch" != "$NODE_ARCH" ]; then
+    warn "$repo:$tag is '$arch', the cluster node is $NODE_ARCH."
+  fi
   if ! docker push "$repo:$tag" >"$log" 2>&1; then
     tail -5 "$log" | indent
     die "docker push $repo:$tag failed -- run 'docker login $REGISTRY' once and re-run."
@@ -92,21 +109,18 @@ build_push() {   # build_push NAME VERSION BUILDARG=VALUE... -> PINNED
   fi
   printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' ||
     die "no registry digest for $repo:$tag after the push."
-  PINNED="$repo:$tag@$digest"
+  REF="$repo:$tag@$digest"
   info "$name: pushed $repo:$tag@${digest:0:19}..."
 }
 
 build_push lake-maint "$LAKE_MAINT_VERSION" \
   "PYTHON_BASE_IMAGE=$PYTHON_BASE_IMAGE" "LAKE_MAINT_VERSION=$LAKE_MAINT_VERSION"
-LAKE_MAINT_IMAGE="$PINNED"
+LAKE_MAINT_IMAGE="$REF"
 build_push kcat "$KCAT_VERSION" \
   "ALPINE_BASE_IMAGE=$ALPINE_BASE_IMAGE" "KCAT_VERSION=$KCAT_VERSION"
-KCAT_IMAGE="$PINNED"
+KCAT_IMAGE="$REF"
 
-mkdir -p "$RENDER_DIR"
-chmod 700 "$RENDER_DIR"
 {
-  echo "# generated by scripts/build-images.sh -- not secret"
   echo "LAKE_MAINT_IMAGE=$LAKE_MAINT_IMAGE"
   echo "KCAT_IMAGE=$KCAT_IMAGE"
-} >"$RENDER_DIR/built-images.env"
+} >"$OUTFILE"

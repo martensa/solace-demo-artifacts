@@ -1,9 +1,18 @@
 # =============================================================
-# ssk-deployment Terraform root -- SSK objects in VPN default on
-# solace-1. Own local state; event-mesh-deployment/terraform is
-# never extended (owner decision 1). Credentials only as TF_VAR_*
-# from the event-mesh tfvars, set at runtime by the `tf` wrapper in
+# ssk-deployment Terraform root -- the Solace side of SSK on
+# solace-2: Message VPN ssk, its two queues and the Kafka bridge
+# (sender to-ssk, receiver from-ssk) to the broker ssk.
+# start.sh applies it with a local state in this directory.
+# stop.sh never runs terraform destroy: it deletes VPN ssk
+# bottom-up through SEMP, checks that it is gone, then removes the
+# state files. SEMP URL and admin login only as TF_VAR_* from the
+# event-mesh tfvars, set at runtime by the `tf` wrapper in
 # scripts/lib.sh -- never a tfvars file here.
+#
+# The provider creates every object with a SEMP PUT that carries
+# only the attributes set here. solace-2 runs SEMP 2.48: never set
+# an attribute that is newer (for example the queue attribute
+# respect_dmq_eligible_enabled, 2.49).
 # =============================================================
 
 terraform {
@@ -17,8 +26,8 @@ terraform {
 }
 
 provider "solacebroker" {
-  alias    = "solace_1"
-  url      = var.solace_1_url
-  username = var.solace_1_username
-  password = var.solace_1_password
+  alias    = "solace_2"
+  url      = var.solace_2_url
+  username = var.solace_2_username
+  password = var.solace_2_password
 }

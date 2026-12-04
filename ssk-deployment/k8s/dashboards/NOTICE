@@ -1,0 +1,14 @@
+SSK Grafana dashboard (ssk.json in this folder)
+
+ssk.json is a modified version of the Nisshi dashboard
+etc/grafana/dashboards/home.json; its text panel lists the changes.
+The original is licensed under the Apache License, Version 2.0, whose
+full text is in LICENSE in this folder.
+
+Attribution notices of the upstream Nisshi NOTICE file:
+
+Nisshi
+Copyright 2024-2026 The Nisshi Authors
+
+This product includes software developed by The Nisshi Authors
+(https://github.com/nisshi-io/solace-nisshi).

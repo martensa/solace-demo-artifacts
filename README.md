@@ -76,11 +76,12 @@ for setup instructions and architecture details.
 
 One-click infrastructure for SSK: Nisshi, Solace's open-source broker
 with the Apache Kafka API, connected to the event mesh through the
-Kafka bridge of `solace-1` (VPN `default`). One broker on Kubernetes
-keeps its Kafka log in PostgreSQL and writes Delta Lake tables to
-RustFS (S3); Kafbat UI, an OTel collector and an end-to-end smoke
-test come with it. `./start.sh` deploys it, `./stop.sh` removes it
-and keeps the data (`--purge` removes the data too).
+Kafka bridge of `solace-2` in its own Message VPN `ssk`. One broker on
+Kubernetes runs the latest Nisshi main build, keeps its Kafka log in
+PostgreSQL and writes Delta Lake tables to RustFS (S3); Kafbat UI and
+an end-to-end smoke test come with it, and its metrics go to the OTel
+collector of the event mesh. `./start.sh` deploys it, `./stop.sh`
+removes everything it created, data included.
 
 See
 [ssk-deployment/README.md](ssk-deployment/README.md)
@@ -107,8 +108,8 @@ and
 - Docker and Docker Compose (for Event Mesh)
 - Terraform 1.5 or later (for Event Mesh)
 - Helm 3 and kubectl (for Agent Mesh)
-- kubectl, Helm (tested with v4), Terraform, python3 with PyYAML, git,
-  perl with shasum, envsubst and docker buildx on an arm64 host (for
+- kubectl, Helm (tested with v4), Terraform, python3, perl with
+  shasum, envsubst, timeout and docker buildx on an arm64 host (for
   SSK)
 - `bash`, `curl`, `jq`, `openssl`
 - Cluster infrastructure from
@@ -136,9 +137,9 @@ cp .env.example .env                 # LLM + Gemini keys, artifact paths
 # SSK (requires solace-lab-infrastructure deployed first)
 cd ../ssk-deployment
 docker login registry.solace.lab     # once (start.sh pushes images)
-./start.sh                           # Nisshi broker, Solace objects,
-                                     # smoke test
-# later: ./stop.sh (keeps the data) or ./stop.sh --purge
+./start.sh                           # latest Nisshi main build, VPN
+                                     # ssk on solace-2, smoke test
+# later: ./stop.sh (removes everything start.sh created, data included)
 ```
 
 See the component READMEs for full details.

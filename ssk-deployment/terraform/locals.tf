@@ -1,20 +1,19 @@
-# The name list (../names.yaml) is the single source of truth for
-# every SSK object name on the brokers.
+# Names and sizes of the SSK objects on solace-2. The names are fixed:
+# start.sh, scripts/lib.sh and scripts/smoke.sh use the same literals.
 locals {
-  n   = yamldecode(file("${path.module}/../names.yaml"))
-  vpn = local.n.solace.vpn
-  t   = local.n.solace.terraform
-  sm  = local.n.solace.smoke
+  vpn          = "ssk"
+  vpn_spool_mb = 1000 # spool quota of VPN ssk, MB
 
-  # Guard: VPN default is shared and the provider creates with SEMP PUT
-  # (create-or-replace), so a Terraform-owned name that equals a protected
-  # event-mesh name would be adopted silently. Every resource carries a
-  # precondition on names_ok (a failed precondition stops the apply).
-  # start.sh additionally refuses to create an object that already exists
-  # on the broker but is not in this state.
-  prot      = local.n.solace.protected
-  tf_names  = [for k, v in local.t : v if k != "kafka_sender_bootstrap"]
-  bad_names = [for v in local.tf_names : v if contains(local.prot.names, v) || anytrue([for p in local.prot.prefixes : startswith(v, p)])]
-  names_ok  = local.vpn == "default" && length(local.bad_names) == 0
-  names_msg = "names.yaml solace.terraform names collide with protected event-mesh names (${join(", ", local.bad_names)}) or solace.vpn is not default."
+  dmq                = "#DEAD_MSG_QUEUE"
+  smoke_queue        = "smoke"
+  smoke_subscription = "smoke/>"
+  smoke_solace_topic = "smoke/v1" # receiver from-ssk publishes here
+
+  # Broker ssk: Service ssk with the fixed ClusterIP that is also its
+  # advertised listener; plaintext, no auth.
+  kafka_bootstrap = "10.43.0.92:9092"
+  kafka_topic_in  = "smoke.in.v1"  # raw topic, read by receiver from-ssk
+  kafka_topic_out = "smoke.out.v1" # raw topic, written by sender to-ssk
+  kafka_sender    = "to-ssk"
+  kafka_receiver  = "from-ssk" # also its consumer group id
 }

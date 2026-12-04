@@ -1,13 +1,14 @@
 # In-cluster name for the lab PostgreSQL (compose container "postgres",
-# project ~/docker-compose/postgres, PostgreSQL 18). Only the broker
-# nisshi uses it: DB and role "nisshi" hold the Kafka log of cluster mdm.
-# The Solace bridge therefore depends on this container: after a Rancher
-# Desktop or Mac restart nisshi-0 crash-loops until Postgres runs again
-# (preflight starts it, start.sh restarts a crash-looping nisshi-0).
+# project ~/docker-compose/postgres, PostgreSQL 18). Only the broker ssk
+# uses it: database and role "ssk" hold the Kafka log of cluster ssk.
+# The broker (and with it the Solace bridge) therefore depends on this
+# container: after a Rancher Desktop or Mac restart ssk-0 crash-loops
+# until Postgres runs again (start.sh starts a stopped container and
+# restarts a crash-looping ssk-0).
 #
-# The container is never managed from here except by "docker exec" (DB and
-# role) and "docker start" (preflight). 172.17.0.1 is the docker0 gateway
-# of the Rancher Desktop VM; the container publishes 5432 there.
+# The container is never managed from here except by "docker exec"
+# (database and role) and "docker start". 172.17.0.1 is the docker0
+# gateway of the Rancher Desktop VM; the container publishes 5432 there.
 #
 # Selectorless Service + manually managed EndpointSlice: the slice needs
 # the label kubernetes.io/service-name, its own managed-by value and a port

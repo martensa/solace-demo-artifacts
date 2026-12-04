@@ -1,17 +1,19 @@
 # Creates the RustFS bucket "lake" idempotently: the Delta tables that the
-# broker nisshi writes (s3://lake/nisshi.<topic>). The Kafka log is in
-# PostgreSQL (10-lab-postgres.yaml), so there is no log bucket. Other
-# buckets are never touched here; ./stop.sh --purge removes every bucket
-# with the PVC.
+# broker ssk writes (s3://lake/ssk.<topic>, DELTA_DATABASE ssk). The Kafka
+# log is in PostgreSQL (10-lab-postgres.yaml), so there is no log bucket.
+# Other buckets are never touched here; ./stop.sh deletes the namespace,
+# and with it the PVC rustfs-data and every bucket.
 #
 # Uses the RustFS image itself, which ships the RustFS CLI "rc". No config
 # file is written: the alias "lab" comes from the env var RC_HOST_lab
-# (Kubernetes expands $(AK)/$(SK) from the env vars defined above it; the
-# keys are hex, so no URL encoding is needed). rc env aliases always sign
-# with region us-east-1, which matches the RustFS region.
+# (Kubernetes expands $(AK)/$(SK) from the env vars defined above it).
+# The keys come from the Secret rustfs-secret of the RustFS chart: the
+# documented RustFS default login (letters only, so no URL encoding is
+# needed). rc env aliases always sign with region us-east-1, which matches
+# the RustFS region.
 #
 # Jobs are immutable: start.sh deletes this Job before every apply and
-# waits for condition=complete (timeout 180 s).
+# waits until it completes.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -53,12 +55,12 @@ spec:
             - name: AK
               valueFrom:
                 secretKeyRef:
-                  name: rustfs-root
+                  name: rustfs-secret
                   key: RUSTFS_ACCESS_KEY
             - name: SK
               valueFrom:
                 secretKeyRef:
-                  name: rustfs-root
+                  name: rustfs-secret
                   key: RUSTFS_SECRET_KEY
             - name: RC_HOST_lab
               value: "http://$(AK):$(SK)@rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"

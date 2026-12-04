@@ -1,11 +1,13 @@
-# Namespace for the SSK infrastructure (Nisshi broker nisshi, RustFS,
-# Kafbat UI, kcat, OTel collector, lake-maint). Pod Security "restricted"
-# is enforced, so every pod in this namespace runs non-root with a
-# read-only root filesystem, seccomp RuntimeDefault and all capabilities
-# dropped.
+# Namespace for the SSK infrastructure: the broker ssk, RustFS, the Kafbat
+# UI, kcat and lake-maint. Pod Security "restricted" is enforced, so every
+# pod runs non-root with a numeric UID, without privilege escalation, with
+# seccomp RuntimeDefault and all capabilities dropped. Every SSK pod also
+# has a read-only root filesystem (not required by the profile).
 #
-# The namespace is kept by a plain ./stop.sh (Secrets and the RustFS PVC
-# live here); only ./stop.sh --purge deletes it.
+# ./stop.sh deletes this namespace and everything in it: the Secret
+# ssk-pg, the RustFS PVC (its PV goes with it) and the objects that the
+# lab puts here (Secret registry-pull-secret from Kyverno, ConfigMap
+# solace-lab-ca-trust-bundle from trust-manager).
 apiVersion: v1
 kind: Namespace
 metadata:

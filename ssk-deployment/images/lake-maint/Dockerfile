@@ -1,5 +1,5 @@
-# lake-maint: Delta table maintenance for s3://lake (OPTIMIZE, VACUUM,
-# checkpoint, log cleanup) and the smoke-test commit watcher.
+# lake-maint: Delta table maintenance for s3://lake (VACUUM, checkpoint,
+# log cleanup) and the smoke-test commit watcher.
 #
 # Built and pushed by scripts/build-images.sh, roughly:
 #   docker build \
@@ -7,8 +7,8 @@
 #     --build-arg LAKE_MAINT_VERSION="$LAKE_MAINT_VERSION" \
 #     -t registry.solace.lab/ssk/lake-maint:<version>-<srchash> \
 #     images/lake-maint
-# PYTHON_BASE_IMAGE comes from defaults.env (python:3.13-slim pinned by
-# digest, already in the local image cache). Target: linux/arm64.
+# PYTHON_BASE_IMAGE comes from defaults.env (python:3.13-slim referenced
+# by digest, already in the local image cache). Target: linux/arm64.
 ARG PYTHON_BASE_IMAGE
 FROM ${PYTHON_BASE_IMAGE}
 

@@ -1,15 +1,23 @@
 # RustFS chart 1.0.7 for ssk-deployment (release "rustfs", namespace
 # ssk-solace-lab). Images are passed by start.sh from defaults.env
-# (--set-string image.rustfs.* / image.initImage.*), the root keys come
-# from the existing Secret rustfs-root (keys RUSTFS_ACCESS_KEY,
-# RUSTFS_SECRET_KEY). No image tags and no secrets in this file.
+# (--set-string image.rustfs.* / image.initImage.*). No image tags here.
 #
-# Renders: ServiceAccount rustfs, ConfigMap rustfs-config, PVC rustfs-data
-# (annotation helm.sh/resource-policy: keep, so helm uninstall keeps the
-# data), Service rustfs-svc (S3 9000, console 9001), Deployment rustfs.
-# Bucket lake (the Delta tables of the broker nisshi; its Kafka log is in
-# PostgreSQL): k8s/20-rustfs-buckets-job.yaml. Console Ingress with lab
-# TLS: k8s/21-lake-console.yaml (the chart Ingress is off).
+# Login: RustFS has no switch to turn authentication off. With both keys
+# empty and allowInsecureDefaults true, the chart renders the Secret
+# rustfs-secret (keys RUSTFS_ACCESS_KEY, RUSTFS_SECRET_KEY) with the
+# documented default rustfsadmin / rustfsadmin; without the flag it
+# refuses to render. Every SSK consumer (broker, lake-maint, bucket and
+# smoke Jobs) reads the keys from that Secret; no key is generated or
+# stored anywhere else. Lab only: lake.solace.lab serves S3 and the admin
+# API with this login (k8s/21-lake-console.yaml).
+#
+# Renders: ServiceAccount rustfs, Secret rustfs-secret, ConfigMap
+# rustfs-config, PVC rustfs-data (annotation helm.sh/resource-policy:
+# keep, so helm uninstall keeps it; ./stop.sh deletes it with the
+# namespace), Service rustfs-svc (S3 9000, console 9001), Deployment
+# rustfs. Bucket lake (the Delta tables of the broker ssk; its Kafka log
+# is in PostgreSQL): k8s/20-rustfs-buckets-job.yaml. Console Ingress with
+# lab TLS: k8s/21-lake-console.yaml (the chart Ingress is off).
 mode:
   standalone:
     enabled: true
@@ -20,7 +28,10 @@ mode:
 replicaCount: 1
 
 secret:
-  existingSecret: rustfs-root
+  allowInsecureDefaults: true # both keys empty -> rustfsadmin / rustfsadmin
+  rustfs:
+    access_key: ""
+    secret_key: ""
 
 config:
   rustfs:
@@ -65,6 +76,10 @@ containerSecurityContext:
 serviceAccount:
   automount: false            # RustFS does not talk to the Kubernetes API
 
+# The chart's standalone Deployment does not render enableServiceLinks
+# (only its distributed StatefulSet does), so the RustFS pod is the one
+# SSK pod that gets the service-link variables of the namespace.
+
 # Scratch space for the read-only root filesystem (same as every SSK pod).
 extraVolumes:
   - name: tmp
@@ -75,7 +90,7 @@ extraVolumeMounts:
     mountPath: /tmp
 
 service:
-  type: ClusterIP             # never LoadBalancer: host port 9000 is solace-1 REST
+  type: ClusterIP             # never LoadBalancer: Mac host port 9000 is the event-mesh broker REST port
 
 affinity:
   podAntiAffinity:

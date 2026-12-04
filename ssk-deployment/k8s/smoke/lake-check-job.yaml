@@ -1,22 +1,28 @@
-# Smoke test helper (rendered and applied only by scripts/smoke.sh, with
-# its own variable list: LAKE_MAINT_IMAGE, SMOKE_RUN_ID).
+# Smoke test helper: only scripts/smoke.sh fills it in (envsubst) and
+# applies it, with its own variable list (LAKE_MAINT_IMAGE, read from
+# CronJob lake-maint).
 #
 # Prints {"event":"baseline","table":...,"version":N} as soon as it has
-# read the current Delta version of s3://lake/nisshi.ssk.smoke.lake.v1
-# (N = -1 when the table does not exist yet), then polls every 2 s until a
-# newer WRITE commit is in the table history (maintenance commits such as
+# read the current Delta version of s3://lake/ssk.smoke.lake.v1 (N = -1
+# when the table does not exist yet), then polls every 2 s until a newer
+# WRITE commit is in the table history (maintenance commits such as
 # OPTIMIZE or VACUUM do not count) and prints {"event":"commit",...}.
-# Then it checks that the raw topics of the smoke test (written by the
-# bridge phases before, with nisshi.schema.validation=false) have no Delta
-# table and prints {"event":"absent","table":...,"ok":true|false} each.
-# Exit 0 on a WRITE commit with both tables absent, 1 on timeout (or when
-# the absence check cannot read the lake), 3 when a raw topic table
-# exists. smoke.sh waits for the baseline line, produces one record on
-# the lake topic through nisshi-0, then waits for condition=complete. The
-# commit decides, also when that produce answered REQUEST_TIMED_OUT or got
-# no answer in time (the write may still complete).
+# Then it checks that the raw topics smoke.in.v1 and smoke.out.v1
+# (written by the bridge loop just before, nisshi.schema.validation=false)
+# have no Delta table and prints {"event":"absent","table":...,"ok":...}
+# for each. Exit 0 on a WRITE commit with both tables absent, 1 on timeout
+# (or when the absence check cannot read the lake), 3 when a raw topic
+# table exists. smoke.sh waits for the baseline line, produces one record
+# on smoke.lake.v1 in pod ssk-0, then waits for the Job. The commit
+# decides, also when that produce answered REQUEST_TIMED_OUT, got no
+# broker answer or did not finish (the write may still complete).
+# activeDeadlineSeconds counts from the Job start: the baseline may take
+# up to 60 s (BASELINE_WAIT of smoke.sh), wait-commit 120 s from it, and
+# the absence check a few seconds more.
 #
-# Same pod shape and S3 settings as the lake-maint CronJob.
+# Delta tables are s3://lake/<DELTA_DATABASE>.<topic> (DELTA_DATABASE ssk).
+# Same pod shape and S3 settings as the lake-maint CronJob; the RustFS
+# login comes from the Secret rustfs-secret of the RustFS chart.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -26,10 +32,9 @@ metadata:
     app.kubernetes.io/part-of: ssk-deployment
     app.kubernetes.io/name: ssk-smoke-lake-check
     app.kubernetes.io/component: tooling
-    ssk.solace.lab/run-id: "${SMOKE_RUN_ID}"
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 180
+  activeDeadlineSeconds: 240
   ttlSecondsAfterFinished: 600
   template:
     metadata:
@@ -37,7 +42,6 @@ spec:
         app.kubernetes.io/part-of: ssk-deployment
         app.kubernetes.io/name: ssk-smoke-lake-check
         app.kubernetes.io/component: tooling
-        ssk.solace.lab/run-id: "${SMOKE_RUN_ID}"
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -55,13 +59,13 @@ spec:
           args:
             - wait-commit
             - --table
-            - nisshi.ssk.smoke.lake.v1
+            - ssk.smoke.lake.v1
             - --timeout
             - "120"
             - --expect-absent
-            - nisshi.ssk.smoke.in.v1
+            - ssk.smoke.in.v1
             - --expect-absent
-            - nisshi.ssk.smoke.out.v1
+            - ssk.smoke.out.v1
           env:
             - name: LAKE_URI
               value: "s3://lake"
@@ -74,12 +78,12 @@ spec:
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: rustfs-root
+                  name: rustfs-secret
                   key: RUSTFS_ACCESS_KEY
             - name: AWS_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: rustfs-root
+                  name: rustfs-secret
                   key: RUSTFS_SECRET_KEY
             - name: HOME
               value: /tmp

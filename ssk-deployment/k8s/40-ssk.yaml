@@ -1,0 +1,275 @@
+# Broker "ssk": Nisshi (Kafka API) on the PostgreSQL storage engine plus
+# the Delta lake writer ("broker delta"), Kafka cluster id ssk. One
+# instance: StatefulSet ssk, pod ssk-0.
+#
+# - Target of the Solace Kafka sender to-ssk and source of the Kafka
+#   receiver from-ssk (solace-2, VPN ssk -> 10.43.0.92:9092, plaintext,
+#   no auth). The fixed ClusterIP is also the advertised listener, so
+#   clients inside and outside the pod network (the solace-2 container)
+#   reach the same address.
+# - Image: the latest published Nisshi main build (ghcr tag edge), copied
+#   to registry.solace.lab/ssk/ssk by start.sh and deployed by digest: a
+#   new main revision rolls the pod; an edge rebuilt from the running
+#   revision (a new index digest) keeps the running copy. A main build
+#   reports the release version, so the pod template also carries its git
+#   revision (ssk.solace.lab/revision); start.sh reads it for that reuse,
+#   for the fallback when edge cannot be read, and for the way back below.
+# - Storage engine PostgreSQL: database and role "ssk" in the lab Postgres
+#   (selectorless Service lab-postgres) hold the Kafka log; retention and
+#   compaction apply. The broker creates its schema at the first start and
+#   never migrates it: a build whose schema version differs from the one
+#   the database records refuses to start ("records schema version" in the
+#   log of ssk-0). start.sh then puts the build that served before back
+#   (the data stays) and stops; ./stop.sh && ./start.sh moves to the new
+#   build with a fresh database (the data is lost).
+# - "broker delta": lake topics are also written to Delta tables
+#   s3://lake/ssk.<topic> on RustFS (DELTA_DATABASE ssk; DATA_LAKE without
+#   a trailing /). The Delta commit runs inside the produce transaction: a
+#   failed lake write rolls the produce back.
+#
+# Per-topic gate: nisshi.schema.validation (default true) switches
+# validation AND the Delta write of a topic; only "false" turns both off.
+# Topic contract (README.md):
+# - raw topics (Solace sender targets, smoke in/out): --partitions 1,
+#   nisshi.schema.validation=false and an explicit retention.ms
+#   (PostgreSQL deletes after 7 days without it); byte-exact, never in
+#   the lake.
+# - lake topics: /schema/<topic>.json, nisshi.lake.z_order (a non-empty,
+#   non-partition column) and an explicit retention.ms.
+# - a topic with neither flag nor schema fails every produce with
+#   UNKNOWN_SERVER_ERROR; the reason (TopicWithoutSchema) is only in this
+#   pod's log. Nisshi auto-creates topics without configs by default,
+#   hence AUTO_CREATE_TOPICS_ENABLE=false.
+# - configs change only through IncrementalAlterConfigs;
+#   nisshi.lake.z_order is cached until the broker restarts.
+# The sweep (every maintenance_interval) runs Kafka retention and
+# compaction plus Delta compact + Z-order of every lake table written
+# since start. The lake part stops at the first table without
+# nisshi.lake.z_order ("Z-order requires at least one column"), so later
+# tables get no OPTIMIZE. Z-order rewrites all files of every lake table
+# on every sweep, in this process (watch the 1Gi limit). The broker never
+# vacuums: the CronJob lake-maint (60-lake-maint.yaml) removes the
+# replaced files.
+#
+# Schemas: /schema is a projected volume of the ConfigMap ssk-schemas
+# (key = <topic>.json, one file per lake topic from k8s/schemas/; created
+# by start.sh before this file is applied). Nisshi re-reads a schema file
+# on every validation (no registry cache expiry is set); the schemas-sha
+# annotation still rolls the pod when a schema file changes.
+#
+# Postgres password: Kubernetes expands $(SSK_PG_PASSWORD) in
+# STORAGE_ENGINE (the helper variable is defined earlier in env; the
+# binary does not read it). Nisshi's own variable expansion (main expands
+# every dollar-brace reference and fails on an unset name) is not used:
+# the render step refuses any leftover placeholder. The password is hex,
+# so it is URL-safe; it lives only in the Secret ssk-pg. pool_max_size
+# (2..262143) and maintenance_interval (with a unit, non-zero, at most
+# 365d) are options in the URL query; start.sh checks both ranges, and its
+# preflight needs pool_max_size + 10 free Postgres connections (the broker
+# does not check max_connections). application_name=ssk names the
+# broker's connections in pg_stat_activity.
+#
+# Metrics: OTLP/HTTP push (metrics only, cumulative) to the event-mesh OTel
+# collector, which publishes 4318 on the docker0 gateway 172.17.0.1 (Nisshi
+# appends /v1/metrics) and writes the metrics to the lab Prometheus with
+# job="ssk" (service.name) and instance="ssk-0" (service.instance.id). SSK
+# never starts, stops or changes that collector: while it is stopped every
+# export fails (logged at debug only), the metrics are lost and the broker
+# runs on. Do not add service.namespace (the job label would become
+# <namespace>/ssk); every other resource attribute becomes a label on
+# every series.
+#
+# StatefulSet so the pod name is stable: a StatefulSet runs at most one
+# ssk-0 (a template change deletes the old pod before the new one starts),
+# so one broker process writes the Kafka log of cluster ssk and the lake
+# tables (lake-maint adds only maintenance commits) -- unless ssk-0 is
+# force-deleted: NEVER delete it with --force or --grace-period=0. No
+# volume besides /tmp and /schema: all state is in PostgreSQL and the
+# bucket lake.
+# - The image is FROM scratch with no USER: a numeric UID is set below and
+#   /tmp is an emptyDir (the only path the broker writes locally).
+# - Readiness = TCP 9092 open. The listener binds only after PostgreSQL
+#   answered and its schema check passed, so "ready" means "PostgreSQL
+#   reachable". The Delta location is not checked at start: a RustFS
+#   outage fails lake-topic produces (rolled back), not raw ones.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ssk
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: ssk
+    app.kubernetes.io/component: broker
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.0.92       # = ADVERTISED_LISTENER_URL, target of the Kafka sender to-ssk
+  selector:
+    app.kubernetes.io/name: ssk
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ssk
+  namespace: ssk-solace-lab
+  labels:
+    app.kubernetes.io/part-of: ssk-deployment
+    app.kubernetes.io/name: ssk
+    app.kubernetes.io/component: broker
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ssk
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: ssk-deployment
+        app.kubernetes.io/name: ssk
+        app.kubernetes.io/component: broker
+      annotations:
+        # content hashes: a changed password Secret or schema file rolls the pod
+        ssk.solace.lab/pg-sha: "${SSK_PG_SHA}"
+        ssk.solace.lab/schemas-sha: "${SSK_SCHEMAS_SHA}"
+        # git revision of the deployed Nisshi main build; the image digest
+        # decides what runs, start.sh reads this to keep a rebuilt edge of
+        # the same revision and to find the way back after a refused start
+        ssk.solace.lab/revision: "${SSK_REVISION}"
+    spec:
+      automountServiceAccountToken: false
+      # The Delta writer (deltalake-aws) reads every env var name, and the
+      # Service ssk would inject SSK_* service-link variables.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15   # SIGTERM: 5 s drain, abort 1 s later
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ssk
+          image: "${SSK_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          args: ["broker", "delta"]
+          ports:
+            - name: kafka
+              containerPort: 9092
+              protocol: TCP
+          env:
+            - name: CLUSTER_ID          # data is keyed by it; never change on existing data
+              value: ssk
+            - name: LISTENER_URL
+              value: "tcp://0.0.0.0:9092"
+            - name: ADVERTISED_LISTENER_URL
+              value: "tcp://10.43.0.92:9092"
+            - name: SSK_PG_PASSWORD     # Kubernetes-only, for the $() expansion below
+              valueFrom:
+                secretKeyRef:
+                  name: ssk-pg
+                  key: password
+            - name: STORAGE_ENGINE      # must come after SSK_PG_PASSWORD (Kubernetes $() expansion)
+              value: "postgres://ssk:$(SSK_PG_PASSWORD)@lab-postgres.ssk-solace-lab.svc.cluster.local:5432/ssk?pool_max_size=${SSK_POOL_MAX_SIZE}&maintenance_interval=${SSK_MAINTENANCE_INTERVAL}&application_name=ssk"
+            - name: SCHEMA_REGISTRY     # /schema (the working directory is /)
+              value: "file://schema"
+            - name: DATA_LAKE           # no trailing /: table URI = DATA_LAKE/DELTA_DATABASE.topic
+              value: "s3://lake"
+            - name: DELTA_DATABASE      # table prefix; keep it set (the upstream default is another name)
+              value: ssk
+            # S3 settings for the Delta writer (bucket "lake" on RustFS)
+            - name: AWS_ENDPOINT
+              value: "http://rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"
+            - name: AWS_ALLOW_HTTP
+              value: "true"
+            - name: AWS_DEFAULT_REGION
+              value: us-east-1
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: rustfs-secret
+                  key: RUSTFS_ACCESS_KEY
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rustfs-secret
+                  key: RUSTFS_SECRET_KEY
+            - name: AUTO_CREATE_TOPICS_ENABLE
+              value: "false"
+            - name: NUM_PARTITIONS
+              value: "1"
+            - name: TOKIO_WORKER_THREADS
+              value: "2"
+            # Bytes of decoded produce batches held at once. Nisshi's default
+            # (at least 1 GiB) is above the memory limit; a request over the
+            # budget waits up to 10 s, then answers REQUEST_TIMED_OUT.
+            - name: PRODUCE_DECODED_BYTES
+              value: "${SSK_PRODUCE_DECODED_BYTES}"
+            - name: RUST_LOG
+              value: "warn,nisshi_broker=info,nisshi_otel=info"
+            - name: NO_COLOR            # plain log lines (tracing-subscriber honours it)
+              value: "1"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT   # event-mesh OTel collector; Nisshi appends /v1/metrics
+              value: "http://172.17.0.1:4318"
+            - name: OTEL_SERVICE_NAME   # Prometheus label job="ssk" (dashboard selector)
+              value: ssk
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES   # $(POD_NAME) is expanded by Kubernetes
+              value: "service.instance.id=$(POD_NAME)"
+            - name: OTEL_METRIC_EXPORT_INTERVAL   # milliseconds
+              value: "15000"
+            # The SDK default; the collector's Prometheus remote write cannot
+            # take delta sums.
+            - name: OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+              value: cumulative
+          startupProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: schema
+              mountPath: /schema
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: schema
+          projected:
+            sources:
+              - configMap:
+                  name: ssk-schemas         # k8s/schemas/*.json, created by start.sh

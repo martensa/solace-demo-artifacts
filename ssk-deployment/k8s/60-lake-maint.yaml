@@ -1,42 +1,25 @@
 # lake-maint: maintenance of the Delta tables in s3://lake that the broker
-# nisshi writes (own image, images/lake-maint, built and pushed by
+# ssk writes (own image, images/lake-maint, built and pushed by
 # scripts/build-images.sh).
 #
-# Per table in LAKE_TABLES: OPTIMIZE compact (today's UTC partition when
-# partition columns are given, else the whole table), VACUUM (lite, files
-# removed more than VACUUM_RETENTION_HOURS ago), checkpoint, log cleanup.
-# A table that does not exist yet is skipped (status=absent). A commit
-# conflict with the broker's own sweep (the broker nisshi runs Delta
-# compact + Z-order of every lake table every maintenance_interval; this
-# needs nisshi.lake.z_order on every lake topic, else the sweep stops at
-# the first table without it) is logged as status=conflict and is not
-# fatal; the next run retries.
-#
-# Tables: whitespace-separated entries "<table>" or
-# "<table>@<year_col>,<month_col>,<day_col>" in two ConfigMaps:
-#   lake-maint-config       LAKE_TABLES (infrastructure, owned by start.sh;
-#                           only the smoke table; re-applied on every start)
-#   lake-maint-config-demo  LAKE_TABLES_DEMO (optional, owned by
-#                           ssk-mdm-demo for its curated table)
-# The demo never edits lake-maint-config: start.sh would take the field
-# back on the next run.
+# Tables: one per lake topic. The ConfigMap ssk-schemas (the same
+# <topic>.json files that the broker reads from /schema) is mounted at
+# SCHEMA_DIR; every <topic>.json there names the table
+# DELTA_DATABASE.<topic>, so s3://lake/ssk.<topic>. Per table: VACUUM
+# (lite, files removed more than VACUUM_RETENTION_HOURS ago), checkpoint,
+# log cleanup. A table that does not exist yet is skipped (status=absent).
+# A commit conflict with a concurrent transaction is logged as
+# status=conflict and is not fatal; the next run retries. The broker never
+# vacuums, so without this CronJob the files that its sweep (Delta compact
+# + Z-order, every maintenance_interval, of the lake tables written since
+# the broker started) replaced would stay in the bucket. No OPTIMIZE here:
+# a second compactor can duplicate rows (deltalake 1.6.6 lets a compaction
+# commit over a concurrent one that removed the same files), so a table not
+# written since the last restart of ssk-0 keeps its small files until its
+# next write.
 #
 # The CronJob never changes table properties: a table-property commit
-# breaks the cached table handle of the broker nisshi until it restarts.
-# "lake-maint set-log-retention" therefore runs only with sts/nisshi
-# scaled to 0 (--nisshi-stopped), which also stops the Solace bridge.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: lake-maint-config
-  namespace: ssk-solace-lab
-  labels:
-    app.kubernetes.io/part-of: ssk-deployment
-    app.kubernetes.io/name: lake-maint
-    app.kubernetes.io/component: maintenance
-data:
-  LAKE_TABLES: "nisshi.ssk.smoke.lake.v1"
----
+# breaks the cached table handle of the broker until it restarts.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -72,7 +55,9 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          enableServiceLinks: false   # deltalake-aws reads every env var name
+          # deltalake-aws reads every env var name, and the Service ssk
+          # would inject SSK_* service-link variables
+          enableServiceLinks: false
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -84,15 +69,13 @@ spec:
               image: "${LAKE_MAINT_IMAGE}"
               imagePullPolicy: IfNotPresent
               args: ["run"]
-              envFrom:
-                - configMapRef:
-                    name: lake-maint-config
-                - configMapRef:
-                    name: lake-maint-config-demo
-                    optional: true
               env:
                 - name: LAKE_URI
                   value: "s3://lake"
+                - name: DELTA_DATABASE        # same value as in the broker (40-ssk.yaml)
+                  value: ssk
+                - name: SCHEMA_DIR            # one table per <topic>.json
+                  value: /schema
                 - name: AWS_ENDPOINT_URL
                   value: "http://rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"
                 - name: AWS_REGION
@@ -102,16 +85,14 @@ spec:
                 - name: AWS_ACCESS_KEY_ID
                   valueFrom:
                     secretKeyRef:
-                      name: rustfs-root
+                      name: rustfs-secret
                       key: RUSTFS_ACCESS_KEY
                 - name: AWS_SECRET_ACCESS_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: rustfs-root
+                      name: rustfs-secret
                       key: RUSTFS_SECRET_KEY
                 - name: VACUUM_RETENTION_HOURS
-                  value: "1"
-                - name: MAX_CONCURRENT_TASKS
                   value: "1"
                 - name: HOME
                   value: /tmp
@@ -131,7 +112,13 @@ spec:
               volumeMounts:
                 - name: tmp
                   mountPath: /tmp
+                - name: schema
+                  mountPath: /schema
+                  readOnly: true
           volumes:
             - name: tmp
               emptyDir:
                 sizeLimit: 256Mi
+            - name: schema
+              configMap:
+                name: ssk-schemas             # k8s/schemas/*.json, created by start.sh

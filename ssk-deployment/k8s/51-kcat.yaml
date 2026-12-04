@@ -1,8 +1,8 @@
-# Kafka toolbox pod (owner decisions 3 and O3): the only Kafka CLI path
-# from the Mac besides the Kafbat UI, and the consumer of the smoke test.
-# Image: Alpine kcat built by scripts/build-images.sh (edenhill/kcat is
-# not multi-arch). The pod just sleeps; use it with
-#   kubectl -n ssk-solace-lab exec deploy/kcat -- kcat -b nisshi:9092 -L
+# Kafka toolbox pod: the Kafka CLI path from the Mac besides the Kafbat
+# UI, and the consumer of the smoke test (scripts/smoke.sh). Image: Alpine
+# kcat built by scripts/build-images.sh (edenhill/kcat is not
+# multi-arch). The pod just sleeps; use it with
+#   kubectl -n ssk-solace-lab exec deploy/kcat -- kcat -b ssk:9092 -L
 apiVersion: apps/v1
 kind: Deployment
 metadata:
