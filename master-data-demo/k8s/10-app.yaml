@@ -1,0 +1,197 @@
+# The demo app: backend (FastAPI) and UI, https://mdd.solace.lab.
+#
+# - One replica: the demo state and the SSE fan-out live in the process.
+# - Solace: SMF to solace-2 through the docker0 address of the node
+#   (172.17.0.1:55558, the compose port of solace-2), VPN ssk (shared
+#   with SSK), client username mdd-app; its password comes from the
+#   Secret mdd-solace.
+# - Nisshi: Kafka API at the Service ssk (namespace ssk-solace-lab).
+# - Delta lake: RustFS in ssk-solace-lab, keys from the Secret mdd-lake
+#   (a copy of rustfs-secret made by install.sh).
+# - enableServiceLinks false: deltalake reads every environment variable
+#   that parses as an S3 setting.
+# - No login: anyone who reaches the ingress can drive the demo (Rancher
+#   Desktop forwards 443 on all Mac interfaces, a known lab trade-off).
+# ${MDD_IMAGE} and ${SECRETS_SHA} are filled in by install.sh.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mdd-app
+  namespace: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-app
+    app.kubernetes.io/component: app
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate          # one process owns the system queues (exclusive)
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mdd-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: master-data-demo
+        app.kubernetes.io/name: mdd-app
+        app.kubernetes.io/component: app
+      annotations:
+        master-data-demo/secrets-sha: "${SECRETS_SHA}"
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: "${MDD_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: MDD_SOLACE_HOST
+              value: "tcp://172.17.0.1:55558"
+            - name: MDD_SOLACE_VPN
+              value: ssk
+            - name: MDD_SOLACE_USER
+              value: mdd-app
+            - name: MDD_SOLACE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mdd-solace
+                  key: MDD_SOLACE_PASSWORD
+            - name: MDD_KAFKA_BOOTSTRAP
+              value: "ssk.ssk-solace-lab.svc.cluster.local:9092"
+            - name: MDD_LAKE_ROOT
+              value: "s3://lake"
+            - name: MDD_DELTA_DATABASE
+              value: ssk
+            - name: MDD_S3_ENDPOINT
+              value: "http://rustfs-svc.ssk-solace-lab.svc.cluster.local:9000"
+            - name: MDD_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mdd-lake
+                  key: MDD_S3_ACCESS_KEY
+            - name: MDD_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mdd-lake
+                  key: MDD_S3_SECRET_KEY
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mdd-app
+  namespace: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-app
+    app.kubernetes.io/component: app
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mdd-app
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mdd-app
+  namespace: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-app
+    app.kubernetes.io/component: app
+spec:
+  secretName: mdd-app-tls
+  dnsNames:
+    - mdd.solace.lab
+  duration: 2160h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: solace-lab-ca-issuer
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mdd-app
+  namespace: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-app
+    app.kubernetes.io/component: app
+  annotations:
+    # no cert-manager issuer annotation: the Certificate above owns the Secret
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"      # SSE
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"  # SSE
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - mdd.solace.lab
+      secretName: mdd-app-tls
+  rules:
+    - host: mdd.solace.lab
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mdd-app
+                port:
+                  name: http

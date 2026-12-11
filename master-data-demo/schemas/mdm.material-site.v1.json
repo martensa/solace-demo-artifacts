@@ -1,0 +1,41 @@
+{
+  "title": "MdmMaterialSiteV1",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^(DE01|NL01|US01|MX01|CN01)/M-[0-9]{6}$"
+    },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id", "entity", "action", "version", "changed_at", "changed_by",
+        "material_id", "region", "site", "site_status", "procurement",
+        "safety_stock", "reorder_point", "lead_time_days"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "entity": { "type": "string", "enum": ["material-site"] },
+        "action": { "type": "string", "enum": ["created", "updated", "discontinued"] },
+        "version": { "type": "integer", "minimum": 1 },
+        "changed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "changed_by": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "material_id": { "type": "string", "pattern": "^M-[0-9]{6}$" },
+        "region": { "type": "string", "enum": ["EU", "AM", "AP"] },
+        "site": { "type": "string", "enum": ["DE01", "NL01", "US01", "MX01", "CN01"] },
+        "site_status": { "type": "string", "enum": ["ACTIVE", "BLOCKED", "DISCONTINUED"] },
+        "procurement": { "type": "string", "enum": ["MAKE", "BUY"] },
+        "safety_stock": { "type": "integer", "minimum": 0 },
+        "reorder_point": { "type": "integer", "minimum": 0 },
+        "lead_time_days": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

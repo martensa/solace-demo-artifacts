@@ -1,0 +1,70 @@
+# History seed (decision D4): 24 months of changes, written once through
+# the Kafka API with historic timestamps (python -m mdd.seed). It decides
+# for the three topics together: it writes into empty topics, finishes
+# an interrupted seed (in any later month too), never extends a complete
+# history, and leaves all three alone as soon as one holds a live change
+# (the smoke change of install.sh, for one) or seeded records it cannot
+# place (another version of the seed; install.sh warns). An empty topic
+# beside either stops it ("history inconsistent"; an empty change log
+# beside seeded lake topics, for one), and so does a record to write
+# dated after its clock ("clock behind": a later run finishes it).
+# install.sh runs it before the Kafka sender starts on a first install,
+# so the history stays oldest first, and deletes the Job after a
+# successful seed (a failed one stays until the next run, with its log
+# unless the deadline below stopped it). Before a bridge hold,
+# install.sh runs the same image as Job mdd-seed-check with --check.
+# ${MDD_IMAGE} is filled in by install.sh.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mdd-seed
+  namespace: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-seed
+    app.kubernetes.io/component: seed
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: master-data-demo
+        app.kubernetes.io/name: mdd-seed
+        app.kubernetes.io/component: seed
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: "${MDD_IMAGE}"
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "mdd.seed"]
+          env:
+            - name: MDD_KAFKA_BOOTSTRAP
+              value: "ssk.ssk-solace-lab.svc.cluster.local:9092"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

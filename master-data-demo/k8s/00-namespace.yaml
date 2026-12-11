@@ -1,0 +1,20 @@
+# Namespace of the demo app. Pod Security "restricted" is enforced: the
+# pods run non-root with a numeric UID, without privilege escalation,
+# with seccomp RuntimeDefault, all capabilities dropped and a read-only
+# root filesystem.
+#
+# ./uninstall.sh deletes this namespace and everything in it: the Secrets
+# mdd-solace and mdd-lake and the objects the lab puts here (Secret
+# registry-pull-secret from Kyverno, ConfigMap solace-lab-ca-trust-bundle
+# from trust-manager).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mdd-demo
+  labels:
+    app.kubernetes.io/part-of: master-data-demo
+    app.kubernetes.io/name: mdd-demo
+    app.kubernetes.io/component: platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

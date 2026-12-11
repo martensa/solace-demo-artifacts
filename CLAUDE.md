@@ -17,6 +17,12 @@ live in their own top-level directories (`sam-retail-ops-demo/`,
 overlay + eval + dashboard + data stores) and layered on the
 infrastructure via idempotent `install.sh` / `uninstall.sh`.
 
+The master data distribution demo (`master-data-demo/`) is layered
+on SSK the same way: its own objects (`mdd*`) inside VPN `ssk` on
+solace-2, its topics `mdm.*` with their schema keys in SSK's
+ConfigMap `ssk-schemas`, and no change to `ssk-deployment/` or
+`event-mesh-deployment/`.
+
 The Agent Mesh and SSK deployments depend on cluster infrastructure
 from the companion repository
 [`solace-lab-infrastructure`](https://github.com/martensa/solace-lab-infrastructure)
@@ -90,6 +96,20 @@ docker login registry.solace.lab   # once (start.sh pushes images)
 Details: `ssk-deployment/README.md`; fixed names, upstream
 identifiers, conventions and pitfalls: `ssk-deployment/CLAUDE.md`.
 
+### Master Data Demo (requires SSK running)
+
+```bash
+cd master-data-demo
+./install.sh     # deploy or update, smoke test; adds the /etc/hosts
+                 # line with sudo (terminal)
+./uninstall.sh   # removes the demo, never VPN ssk; run it before
+                 # ssk-deployment/stop.sh; --purge-data also deletes
+                 # its topics and schema keys
+```
+
+Details: `master-data-demo/README.md`; decisions, facts and spike
+results: `master-data-demo/DESIGN.md`.
+
 ## Terraform Conventions (event-mesh-deployment)
 
 - Two aliased providers (`solacebroker.solace_1` and
@@ -134,6 +154,12 @@ identifiers, conventions and pitfalls: `ssk-deployment/CLAUDE.md`.
   in `ssk-deployment/` (the Terraform state holds none); the SEMP
   login of solace-2 is read at runtime from the event-mesh tfvars and
   never copied or printed.
+- Master data demo: the generated password of the client username
+  `mdd-app` lives only in the Kubernetes Secret `mdd-solace`
+  (namespace `mdd-demo`); `mdd-lake` holds a copy of SSK's RustFS
+  login. `install.sh` writes no secret file into `master-data-demo/`
+  and keeps the password out of the Terraform state; the SEMP login is
+  read like SSK's.
 
 ## Subprojects with their own CLAUDE.md
 

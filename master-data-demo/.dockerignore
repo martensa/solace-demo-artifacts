@@ -1,0 +1,7 @@
+# Build context of app/Dockerfile: only the app and the schemas.
+*
+!app/requirements.txt
+!app/mdd/**
+!app/static/**
+!schemas/*.json
+**/__pycache__

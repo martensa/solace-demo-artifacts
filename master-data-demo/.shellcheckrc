@@ -1,0 +1,6 @@
+# shellcheck settings of master-data-demo (same as ssk-deployment): follow
+# the sourced files; SCRIPTDIR/scripts finds ../defaults.env of lib.sh when
+# install.sh, uninstall.sh or preflight.sh is checked.
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/scripts

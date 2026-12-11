@@ -1,0 +1,43 @@
+{
+  "title": "MdmMaterialV1",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^M-[0-9]{6}$"
+    },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id", "entity", "action", "version", "changed_at", "changed_by",
+        "material_id", "name", "type", "group", "base_unit", "gross_weight_g",
+        "gtin", "status", "list_price", "currency"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "entity": { "type": "string", "enum": ["material"] },
+        "action": { "type": "string", "enum": ["created", "updated", "discontinued"] },
+        "version": { "type": "integer", "minimum": 1 },
+        "changed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "changed_by": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "material_id": { "type": "string", "pattern": "^M-[0-9]{6}$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "type": "string", "enum": ["FIN", "SEMI", "RAW", "TRD"] },
+        "group": { "type": "string", "enum": ["ELEC", "MECH", "CHEM", "PACK"] },
+        "base_unit": { "type": "string", "enum": ["EA", "KG", "L", "M"] },
+        "gross_weight_g": { "type": "integer", "minimum": 0 },
+        "gtin": { "type": "string", "pattern": "^[0-9]{13}$" },
+        "status": { "type": "string", "enum": ["ACTIVE", "BLOCKED", "DISCONTINUED"] },
+        "list_price": { "type": "string", "pattern": "^[0-9]{1,7}\\.[0-9]{2}$" },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      }
+    }
+  }
+}

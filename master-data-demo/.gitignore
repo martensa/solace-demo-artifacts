@@ -1,0 +1,20 @@
+# master-data-demo -- the root .gitignore already ignores .terraform/,
+# .terraform.lock.hcl, *.tfstate, *.tfstate.backup and terraform.tfvars.
+# Secret files: the scripts write none in this folder; never commit one
+.env*
+# Editor backups and autosaves
+*~
+\#*#
+# Terraform: every state copy, plans (a saved plan holds the TF_VAR_*
+# SEMP login in plain text), variable files, overrides and crash logs
+*.tfstate*
+*.tfplan
+tfplan
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+crash.log
+crash.*.log
