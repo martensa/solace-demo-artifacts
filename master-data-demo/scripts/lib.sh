@@ -709,7 +709,7 @@ build_push() {
   elif docker pull ${plat[@]+"${plat[@]}"} "$IMAGE_REPO:$MDD_IMAGE_TAG" >"$log" 2>&1; then
     info "$IMAGE_REPO:$MDD_IMAGE_TAG pulled from $REGISTRY"
   else
-    info "building $IMAGE_REPO:$MDD_IMAGE_TAG (needs Docker Hub for the base image and PyPI)"
+    info "building $IMAGE_REPO:$MDD_IMAGE_TAG (unless cached: the base image from Docker Hub, wheels from PyPI)"
     if ! docker build ${plat[@]+"${plat[@]}"} \
       --build-arg "PYTHON_BASE_IMAGE=$PYTHON_BASE_IMAGE" --build-arg "MDD_VERSION=$MDD_VERSION" \
       -f "$MDD_DIR/app/Dockerfile" -t "$IMAGE_REPO:$MDD_IMAGE_TAG" "$MDD_DIR" >"$log" 2>&1; then

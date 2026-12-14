@@ -1,3 +1,6 @@
+# check=skip=InvalidDefaultArgInFrom
+# (the line above is a BuildKit directive: PYTHON_BASE_IMAGE has no
+# default on purpose, defaults.env is the one place for its digest)
 # mdd-app: the backend and UI of the master data distribution demo, the
 # history seed (python -m mdd.seed) and the checks (python -m mdd.probe).
 #

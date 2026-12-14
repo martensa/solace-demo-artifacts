@@ -163,18 +163,28 @@ def cmd_raw(topic: str, payload: str) -> int:
 
 
 def cmd_replay(system: str, start: str, seconds: int) -> int:
-    seen = []
-    m = _mesh(lambda e: seen.append(e) if e.get("kind") == "delivery" else None)
+    seen, ends = [], []
+
+    def sink(e):
+        if e.get("kind") == "delivery":
+            seen.append(e)
+        elif e.get("kind") == "flow-down":
+            ends.append(e.get("error"))
+
+    m = _mesh(sink)
     try:
         when = None if start == "all" else datetime.fromisoformat(
             start.replace("Z", "+00:00"))
         t0 = time.monotonic()
         reason = m.replay_system(system, when)
-        print(f"replay {system} from {start}: {reason or 'started'} "
+        what = reason or ("began, then the broker ended the flow" if ends else "started")
+        print(f"replay {system} from {start}: {what} "
               f"({(time.monotonic() - t0) * 1000:.0f} ms)")
         time.sleep(seconds)
         print(f"deliveries in {seconds} s: {len(seen)}; first topics: "
               f"{[e['topic'] for e in seen[:3]]}")
+        if ends:
+            print(f"the broker ended the flow: {'; '.join(map(str, ends))}")
     finally:
         m.close()
     return 0

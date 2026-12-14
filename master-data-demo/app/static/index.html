@@ -22,133 +22,221 @@
     <div class="kpi accent"><b id="kpiFiltered">0</b><span>filtered at the broker <em id="kpiPct"></em></span></div>
     <div class="kpi"><b id="kpiRetained">0</b><span>changes retained in Nisshi</span></div>
   </div>
-  <div class="conn" id="conn"><i></i><span>connecting</span></div>
+  <div class="conn" id="conn" role="status"><i></i><span>connecting</span></div>
 </header>
 
-<main>
+<main class="app">
   <aside class="side">
-    <section class="card">
-      <h2>Demo script</h2>
-      <ol class="steps" id="steps"></ol>
-      <div class="tools">
-        <button class="btn ghost" id="btnTraffic" type="button">Live traffic</button>
-        <button class="btn ghost" id="btnReset" type="button">Reset counters</button>
-      </div>
+    <section class="card ready" aria-labelledby="readyTitle">
+      <h2 id="readyTitle"><span class="no">1</span>Ready <em class="badge" id="readyBadge" role="status"></em></h2>
+      <p class="sd">Broker, system queues, Kafka bridge, Nisshi topics and Delta tables.</p>
+      <div class="checks" id="checks"></div>
     </section>
-    <section class="card">
-      <h2>What just happened</h2>
-      <ul class="log" id="log"></ul>
+    <section class="card logcard" aria-labelledby="logTitle">
+      <h2 id="logTitle">What just happened</h2>
+      <ul class="log" id="log" aria-live="off"></ul>
     </section>
   </aside>
 
-  <div class="content">
-    <section class="stage card" id="stage">
+  <div class="work">
+    <section class="card env" id="env" aria-label="Environment: publisher, Solace, Nisshi and the systems">
       <svg id="wires" aria-hidden="true"></svg>
+      <canvas id="flow" aria-hidden="true"></canvas>
+
       <div class="col pubs">
         <div class="colhead">Publisher</div>
         <div class="node pub" id="node-hub">
-          <div class="ntitle">MDM hub</div>
+          <div class="nhead"><span class="ntitle">MDM hub</span><span class="pill d" id="hubLive">idle</span></div>
           <div class="nsub">golden records &middot; publishes each change once</div>
           <div class="ncount"><b id="cntPublished">0</b> published</div>
-          <code>mdm/&lt;entity&gt;/&lt;action&gt;/v1/...</code>
+          <code class="pattern">mdm/&lt;entity&gt;/&lt;action&gt;/v1/...</code>
           <div class="catalog" id="catalogInfo"></div>
+        </div>
+        <div class="controls">
+          <div class="live">
+            <button class="btn" id="btnLive" type="button">Start live data</button>
+            <select id="liveRate" aria-label="Live data: changes per second">
+              <option value="1">1/s</option>
+              <option value="2" selected>2/s</option>
+              <option value="5">5/s</option>
+              <option value="10">10/s</option>
+            </select>
+          </div>
+          <div class="ctlrow">
+            <button class="btn ghost" id="btnBurst" type="button">Publish 20</button>
+            <button class="btn ghost danger" id="btnResetDemo" type="button"
+              title="Click twice: live data off, every system online, no new system, no own subscription, counters, stream and log cleared. Topics, Delta tables and the history stay.">Reset demo</button>
+          </div>
+        </div>
+        <div class="legend" title="What moves on the wires">
+          <span><i class="lg-pub"></i>published</span>
+          <span><i class="lg-sys"></i>delivered</span>
+          <span><i class="lg-kept"></i>kept in a queue</span>
+          <span><i class="lg-nis"></i>into Nisshi</span>
+          <span><i class="lg-rep"></i>replay</span>
+          <span><i class="lg-own"></i>yours</span>
         </div>
       </div>
 
       <div class="col brokercol">
         <div class="colhead">Event broker</div>
         <div class="node broker" id="node-broker">
-          <div class="ntitle">Solace</div>
-          <div class="nsub" id="brokerUrl"></div>
-          <div class="anatomy">
-            <div class="alabel">Topic: one level per business key</div>
-            <div class="alevels">
-              <span class="lv root">mdm</span><span class="lv obj">entity</span><span class="lv act">action</span><span class="lv ver">v1</span><span class="lv cls">type | region</span><span class="lv grp">group | site</span><span class="lv key">id</span>
-            </div>
-            <div class="alabel">Last published</div>
-            <div class="lasttopic" id="lastTopic">-</div>
-          </div>
-          <div class="bfacts">
-            <div><b id="factSubs">0</b><span>topic subscriptions</span></div>
-            <div><b id="factQueues">0</b><span>durable queues</span></div>
-            <div><b>200 MB</b><span>replay log</span></div>
-          </div>
+          <div class="nhead"><span class="ntitle">Solace</span><span class="burl" id="brokerUrl"></span></div>
+          <div class="alabel"><span id="lastLabel">Last published</span> <span class="fan" id="fanOut"></span></div>
+          <div class="lasttopic" id="lastTopic">-</div>
+          <div class="bfacts"><span><b id="factSubs">0</b> subscriptions</span><span title="durable queues: one per system, three for the Kafka bridge"><b id="factQueues">0</b> queues</span><span><b>200 MB</b> replay log</span></div>
         </div>
-        <div class="bridge" id="node-bridge"><i></i><span>Kafka bridge</span><code>mdd-to-ssk</code></div>
+        <div class="bridge" id="node-bridge"><span class="bl">Kafka bridge</span><i></i><code>mdd-to-ssk</code></div>
         <div class="node nisshi" id="node-nisshi">
-          <div class="ntitle">Solace Nisshi <small>Kafka API</small></div>
+          <div class="nhead"><span class="ntitle">Solace Nisshi</span><small>Kafka API</small></div>
           <div class="nsub">log in PostgreSQL &middot; lake tables in object storage</div>
           <div class="ntopics" id="nTopics"></div>
+          <div class="ndelta" id="nDelta"></div>
         </div>
       </div>
 
       <div class="col cons">
         <div class="colhead">Systems <small>each receives only what its subscription selects</small></div>
+        <div class="colhead units" aria-hidden="true"><span>received</span><span>filtered</span></div>
         <div id="consumers"></div>
-        <div class="node consumer adhoc">
-          <div>
-            <div class="chead"><span class="ntitle">Try your own subscription</span><span class="pill d">direct</span></div>
-            <div class="adhocrow">
-              <input type="text" id="customTopic" placeholder="mdm/material/discontinued/&gt;" spellcheck="false">
-              <button class="btn sm" id="btnCustom" type="button">Subscribe</button>
-            </div>
-            <div class="cerr" id="customErr"></div>
-          </div>
-          <div class="cright"><div class="cnums"><div class="got"><b id="customCount">0</b><span>received</span></div></div></div>
-        </div>
       </div>
     </section>
 
-    <div class="row2">
-      <section class="card" id="retentionCard">
-        <h2>Long retention <small>the change log keeps every change, forever</small></h2>
-        <div class="facts4" id="retentionFacts"></div>
-        <div class="months" id="months"><div class="empty">Changes per month appear once the Delta tables answer.</div></div>
-        <p class="hint">Topic <code>mdm.changes.v1</code>: <code>retention.ms=-1</code>, <code>cleanup.policy=delete</code>, key = Solace topic. History before go-live was imported from the legacy system (changed_by <code>legacy-import</code>).</p>
-      </section>
+    <section class="card stepcard">
+      <div class="tabs" role="tablist" aria-label="Demo script, steps 2 to 8" id="tabs"></div>
+      <div class="panels">
 
-      <section class="card" id="compactionCard">
-        <h2>Compaction <small>latest value per material</small></h2>
-        <div id="compaction"></div>
-        <div class="inspect">
-          <input type="text" id="inspectId" value="M-100001" spellcheck="false" aria-label="Material id">
-          <button class="btn sm" id="btnInspect" type="button">Inspect</button>
-        </div>
-        <div id="inspect"></div>
-      </section>
-    </div>
+        <section class="panel fill" id="panel-publish" role="tabpanel" aria-labelledby="tab-publish" hidden>
+          <div class="phead" id="head-publish"></div>
+          <div class="pbody g3">
+            <div class="pane">
+              <div class="ph">Event stream <small>each change once; the dots: the systems that got it</small></div>
+              <div class="stream" id="stream" role="listbox" aria-label="Event stream, newest first"><div class="empty">Nothing published yet.</div></div>
+            </div>
+            <div class="pane">
+              <div class="ph">Payload <small>pick an event in the stream (click, arrow keys)</small></div>
+              <pre class="payload" id="payload">-</pre>
+            </div>
+            <div class="pane scroll">
+              <div class="ph">Try your own subscription <small>direct, wildcards on any level</small></div>
+              <div class="alevels" title="Topic: one level per business key">
+                <span class="lv root">mdm</span><span class="lv obj">entity</span><span class="lv act">action</span><span class="lv ver">v1</span><span class="lv cls">type | region</span><span class="lv grp">group | site</span><span class="lv key">id</span>
+              </div>
+              <div class="adhocrow">
+                <input type="text" id="customTopic" placeholder="mdm/material/discontinued/&gt;" spellcheck="false" aria-label="Own subscription">
+                <button class="btn sm" id="btnCustom" type="button">Subscribe</button>
+              </div>
+              <div class="chips" id="customChips"></div>
+              <div class="cerr" id="customErr" aria-live="polite"></div>
+              <div class="ph gap">Bandwidth <small>broker filtering against every system taking the full feed</small></div>
+              <div class="vinputs">
+                <label>Changes per day<input id="vChanges" type="number" min="0" step="1000" value="200000"></label>
+                <label>Avg. event size (KB)<input id="vSize" type="number" min="0.1" step="0.1" value="1"></label>
+                <label>Consuming systems<input id="vSystems" type="number" min="1" step="1" value="40"></label>
+              </div>
+              <div class="vbars">
+                <div class="vbar"><span>Every system gets the full feed</span><div class="track"><i class="naive"></i></div><b id="vNaive">-</b></div>
+                <div class="vbar"><span id="vWithLabel">With topic filtering (share measured here)</span><div class="track"><i class="with" id="vWithBar"></i></div><b id="vWith">-</b></div>
+              </div>
+              <p class="hint" id="vHint">Measured share: the deliveries in this demo against every change once per system.</p>
+            </div>
+          </div>
+        </section>
 
-    <section class="card lake" id="lakeCard">
-      <h2><span class="delta">&Delta;</span> Delta Lake <small>written by Nisshi itself: lake topics append to Delta tables, no connector, no ETL job</small></h2>
-      <div class="lakegrid" id="lakeTables"></div>
-      <div class="queries" id="queries"></div>
-      <pre class="sql" id="sql" hidden></pre>
-      <div class="tablewrap"><table id="result"><thead></thead><tbody></tbody></table></div>
-      <div class="empty" id="resultEmpty">Pick a query.</div>
+        <section class="panel" id="panel-outage" role="tabpanel" aria-labelledby="tab-outage" hidden>
+          <div class="phead" id="head-outage"></div>
+          <div class="pbody g2">
+            <div class="pane">
+              <div class="ph" id="outTitle">System</div>
+              <div class="facts" id="outFacts"></div>
+              <p class="hint" id="outHint"></p>
+            </div>
+            <div class="pane">
+              <div class="ph">What happens</div>
+              <ul class="points">
+                <li>Each system has its own durable queue <code>mdd.&lt;system&gt;</code>: while the system is offline, the broker keeps its slice there.</li>
+                <li>The hub publishes as before, and the other systems are not slowed down.</li>
+                <li>"Bring online": the queue delivers what it kept, in order. Nothing is sent again from the source.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" id="panel-onboard" role="tabpanel" aria-labelledby="tab-onboard" hidden>
+          <div class="phead" id="head-onboard"></div>
+          <div class="pbody g2">
+            <div class="pane">
+              <div class="ph">Bootstrap <small>the latest value per key, not the whole history</small></div>
+              <div id="onbCompare"><div class="empty">Pick a subscription, then "Bootstrap and go live".</div></div>
+            </div>
+            <div class="pane">
+              <div class="ph">What happens</div>
+              <ul class="points">
+                <li>The new system reads the compacted topics with the Kafka API: one record per key, the latest value.</li>
+                <li>It keeps the records that match its subscription, then goes live on the broker with the same subscription language.</li>
+                <li>No extract file, no full reload from the MDM hub. "Remove new system" undoes the step.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel fill" id="panel-replay" role="tabpanel" aria-labelledby="tab-replay" hidden>
+          <div class="phead" id="head-replay"></div>
+          <div class="pbody g2">
+            <div class="pane scroll">
+              <div class="ph">Two tiers <small>the start time picks the source</small></div>
+              <div class="timeline" id="timeline">
+                <div class="tl-band nisshi" id="tlNisshi"><span>Nisshi change log: every change, kept forever</span></div>
+                <div class="tl-band broker" title="Broker replay log: the recent changes, replayed by the broker itself"><span>Broker replay log</span></div>
+                <div class="tl-axis" id="tlAxis"></div>
+                <div class="tl-mark" id="tlMark"><span id="tlMarkLabel"></span></div>
+              </div>
+              <p class="hint">"Auto tier" asks the broker first; a start before its replay log reaches back goes to Nisshi. A broker replay restarts the queue from the log, so it runs only while the system is online; wait until it has caught up and a Nisshi replay into it has arrived, or the restart drops what its queue still had to deliver.</p>
+              <div class="ph gap">Last replay</div>
+              <div class="result" id="replayResult"><div class="empty">No replay yet.</div></div>
+            </div>
+            <div class="pane">
+              <div class="ph">Replayed events <small>only the chosen system receives them</small></div>
+              <div class="stream mini" id="replayStream"><div class="empty">Replayed changes appear here.</div></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" id="panel-retention" role="tabpanel" aria-labelledby="tab-retention" hidden>
+          <div class="phead" id="head-retention"></div>
+          <div class="pbody">
+            <div class="facts f4" id="retentionFacts"></div>
+            <div class="months" id="months"><div class="empty">Changes per month appear once the Delta tables answer.</div></div>
+            <p class="hint">Topic <code>mdm.changes.v1</code>: <code>retention.ms=-1</code>, <code>cleanup.policy=delete</code>, key = Solace topic. History before go-live was imported from the legacy system (changed_by <code>legacy-import</code>).</p>
+          </div>
+        </section>
+
+        <section class="panel" id="panel-analytics" role="tabpanel" aria-labelledby="tab-analytics" hidden>
+          <div class="phead" id="head-analytics"></div>
+          <div class="pbody">
+            <div class="lakegrid" id="lakeTables"></div>
+            <pre class="sql" id="sql" hidden></pre>
+            <div class="tablewrap"><table id="result"><thead></thead><tbody></tbody></table></div>
+            <div class="empty" id="resultEmpty">Pick a query.</div>
+          </div>
+        </section>
+
+        <section class="panel" id="panel-compaction" role="tabpanel" aria-labelledby="tab-compaction" hidden>
+          <div class="phead" id="head-compaction"></div>
+          <div class="pbody g2">
+            <div class="pane">
+              <div class="ph">Compacted topics <small>records in the log against distinct keys</small></div>
+              <div id="compaction"></div>
+            </div>
+            <div class="pane">
+              <div class="ph">One material <small>latest value and every version</small></div>
+              <div id="inspect"><div class="empty">Inspect a material.</div></div>
+            </div>
+          </div>
+        </section>
+
+      </div>
     </section>
-
-    <div class="row2">
-      <section class="card streamcard">
-        <h2>Event stream <small>click an event for its payload</small></h2>
-        <div class="legend" id="legend"></div>
-        <div class="stream" id="stream"><div class="empty">Nothing published yet: start with step 2.</div></div>
-        <pre class="payload" id="payload" hidden></pre>
-      </section>
-
-      <section class="card value">
-        <h2>Bandwidth <small>broker filtering against every system taking the full feed</small></h2>
-        <div class="vinputs">
-          <label>Changes per day<input id="vChanges" type="number" min="0" step="1000" value="200000"></label>
-          <label>Avg. event size (KB)<input id="vSize" type="number" min="0.1" step="0.1" value="1"></label>
-          <label>Consuming systems<input id="vSystems" type="number" min="1" step="1" value="40"></label>
-        </div>
-        <div class="vbars">
-          <div class="vbar"><span>Every system gets the full feed</span><div class="track"><i class="naive"></i></div><b id="vNaive">-</b></div>
-          <div class="vbar"><span id="vWithLabel">With topic filtering (share measured here)</span><div class="track"><i class="with" id="vWithBar"></i></div><b id="vWith">-</b></div>
-        </div>
-        <p class="hint" id="vHint">Measured share: the deliveries in this demo against every change once per system.</p>
-      </section>
-    </div>
   </div>
 </main>
 <script src="/static/app.js"></script>

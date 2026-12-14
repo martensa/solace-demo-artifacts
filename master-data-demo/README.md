@@ -105,9 +105,12 @@ Links after the install:
 
 ## Run the Demo
 
-The sidebar of the UI lists the steps; each has its buttons, and the
-log below it explains what just happened. The talk track has what to
-say: [talk-track.md](talk-track.md).
+The UI keeps the environment in view: the MDM hub, Solace, Nisshi and
+the systems on top, where each change flows as it happens. Step 1
+(Ready) and "What just happened" sit on the left, steps 2 to 8 are tabs
+below the environment (the keys 2 to 8 switch them). Each tab has its
+buttons and the key point to say; the talk track has the rest:
+[talk-track.md](talk-track.md).
 
 1. Ready: broker, system queues, Kafka bridge, topics and Delta tables
 2. Publish once, filter at the broker: a burst of mixed changes
@@ -119,13 +122,21 @@ say: [talk-track.md](talk-track.md).
 8. Compaction: records against keys, the next sweep, one material's
    latest value next to its full history
 
-"Live traffic" publishes a steady trickle of changes; "Reset counters"
-resets the UI counters only, never data.
+"Start live data" publishes a steady trickle of changes (1 to 10 per
+second), "Publish 20" a burst. "Reset demo" (click twice within 4
+seconds) goes back to the start of the script: live data off, every
+system online, the new system and the own subscription removed, then,
+once the queues delivered what they still held (at most 15 s),
+counters, stream and log cleared and the page back on tab 2. It never
+touches data: topics, Delta tables and the history stay.
+
+The page fits the screen from 1180 x 700 pixels (on a laptop, full
+screen helps); smaller windows scroll as a whole.
 
 Compaction runs at the broker's hourly maintenance sweep
 (`SSK_MAINTENANCE_INTERVAL` of SSK, 1 h). Until the next sweep a
-compacted topic still holds older versions; the panel shows them as
-"gone at the next sweep" and the time of the last sweep it saw.
+compacted topic still holds older versions; tab 8 shows them as "gone
+at the next sweep" and the time of the last sweep it saw.
 
 ## Uninstall
 

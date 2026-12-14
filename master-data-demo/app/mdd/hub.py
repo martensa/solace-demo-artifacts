@@ -2,8 +2,8 @@
 and Delta pollers, replay and onboarding jobs.
 
 Solace callbacks and the workers run on threads; everything they share
-sits behind one lock. The SSE clients pull from a sequence-numbered ring
-(stream rows, log lines) plus a state snapshot.
+sits behind one lock. The SSE clients pull sequence-numbered items
+(stream rows, broker replay deliveries, log lines) plus a state snapshot.
 
 Counters per system, since the last reset (the new system: since its
 onboarding): received (every message its flow got), replayed (the
@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from . import nisshi
@@ -42,8 +43,11 @@ log = logging.getLogger("mdd.hub")
 ALL_SYSTEMS = [*SYSTEMS, NEW_SYSTEM]
 STREAM_KEEP = 400
 LOG_KEEP = 60
+REPLAYED_KEEP = 200   # the deliveries of a broker replay, for the UI
 SWEEP_INTERVAL = timedelta(hours=1)  # ssk-deployment SSK_MAINTENANCE_INTERVAL
 TIERS = ("auto", "broker", "nisshi")
+# a job in the notes and errors: one of its kind, and its name
+JOB_NAMES = {"onboard": ("an onboarding", "Onboarding"), "replay": ("a replay", "Replay")}
 # What a Nisshi replay may leave on the queue of an offline system:
 # about half of its 40 MB (terraform/locals.tf system_queue_mb, ~0.5 KB a
 # change); the rest stays free for the live changes of the outage. A full
@@ -53,6 +57,12 @@ OFFLINE_KEEP_MAX = 30_000
 # delivery for SETTLE_QUIET_S (at most SETTLE_MAX_S).
 SETTLE_QUIET_S = 1.0
 SETTLE_MAX_S = 15.0
+# A queue that goes offline ("Take offline", a flow the broker ends):
+# what the tap routed to it in the last LATELY_S may still be on its way
+# to the flow, and a delivery the queue's thread was handling as "Take
+# offline" ended the flow lands up to UNBIND_SETTLE_S later.
+LATELY_S = 2.0
+UNBIND_SETTLE_S = 0.1
 # What this pod added to mdd.new-system and may have left there: /tmp is
 # an emptyDir, so a restart of the container finds it and removes it.
 NEW_SYSTEM_STATE = "mdd-new-system.json"
@@ -78,6 +88,16 @@ def _key(ev: dict) -> str:
         return ""
 
 
+def _count(k: int, noun: str) -> str:
+    """A count for a note: "1 record", "1,234 records"."""
+    return f"{k:,} {noun}" + ("" if k == 1 else "s")
+
+
+def _changes(k: int) -> str:
+    """A count of changes for a note: "1 change", "1,234 changes"."""
+    return _count(k, "change")
+
+
 class Hub:
     def __init__(self, settings: Settings):
         self.s = settings
@@ -90,6 +110,10 @@ class Hub:
         self.seq = 0
         self.ring: deque = deque(maxlen=STREAM_KEEP)
         self.logs: deque = deque(maxlen=LOG_KEEP)
+        self.replays: deque = deque(maxlen=REPLAYED_KEEP)
+        # seq of the last "Reset demo": the UI drops what it shows from
+        # before it (stream rows, log lines, the steps it marked done)
+        self.reset_seq = 0
         self.catalog = None
         self.mesh = Mesh(settings, self._sink)
         self.ready = False
@@ -105,11 +129,38 @@ class Hub:
         self.offline_since: dict[str, int] = {}       # system -> published count
         self.held = dict(zero)            # live changes kept on an offline queue
         self.held_replay = dict(zero)     # replays kept there
+        # system -> the changes tapped while "Take offline" unbinds its
+        # queue: kept unless the queue delivered them before the unbind
+        # ended, which is known only then
+        self.unbinding: dict[str, list] = {}
+        # systems whose queue a broker replay binds anew: online for the UI
+        self.rebinding: set[str] = set()
+        # system -> what the tap routed to its queue lately while it was
+        # online and not draining (live changes; replays also while it
+        # drains), or while a broker replay binds the queue anew (replay,
+        # event id, sender time, monotonic time): a queue that goes offline
+        # keeps what its flow had not delivered yet, and _rebound counts
+        # what came while it rebound
+        self.lately: dict[str, deque] = {n: deque(maxlen=2048) for n in ALL_SYSTEMS}
+        # offline system -> what it was counted to keep at its unbind (or
+        # tapped in the LATELY_S after it, or while a flow binds its queue
+        # all the same) that its ended flow may still deliver: ([(event
+        # id, sent)] live, [...] copies, monotonic time of the unbind);
+        # "Bring online" drops it before the new bind
+        self.in_flight: dict[str, tuple[list, list, float]] = {}
+        self.resetting = False            # reset_demo runs
+        self.inflight = 0                 # commands of the page running (command_gate)
         # system -> its live count (received - replayed) once the changes
         # its queue kept are delivered: they come first after "Bring online"
         # (or an accepted broker replay), and the live changes routed
         # meanwhile wait behind them, so those count when routed too
         self.kept_until: dict[str, int] = {}
+        # system -> its count of Nisshi copies received (Mesh.copy_counts)
+        # once the copies its queue kept are delivered: set by "Bring online"
+        # like kept_until, so a queue that goes offline again before still
+        # counts the rest as kept; an accepted broker replay empties the
+        # queue, and the end of the live drain shows them delivered (FIFO)
+        self.copies_until: dict[str, int] = {}
         # system -> (event id, sender time) of the newest live change so
         # counted: once its queue delivers it, or a live change sent later,
         # nothing kept is left in front (FIFO) and the drain is over
@@ -149,12 +200,14 @@ class Hub:
                     with self.lock:
                         self.catalog = cat
                     self.note(f"Golden records restored from the compacted topics: "
-                              f"{len(cat.materials)} materials, {len(cat.sites)} site records "
-                              f"({sum(s['records'] for s in stats)} records read).")
+                              f"{len(cat.materials):,} materials, {len(cat.sites):,} site records "
+                              f"({sum(s['records'] for s in stats):,} records read).")
                 with self.lock:
                     # a flow the broker ended in a failed attempt must not
                     # outlive it: this attempt binds every queue afresh
                     self.offline_since.clear()
+                    self.in_flight.clear()
+                    self.copies_until.clear()
                     for n in ALL_SYSTEMS:
                         self.held[n] = self.held_replay[n] = 0
                 self.mesh.connect()
@@ -206,23 +259,37 @@ class Hub:
                                "try again in a few seconds")
         raise RuntimeError("not connected yet")
 
+    def _wait_quiet(self, max_s: float) -> bool:
+        """Wait until the queues have delivered nothing for SETTLE_QUIET_S,
+        none that is bound still owes changes it kept (an offline one
+        delivers nothing until "Bring online") and nothing new was pushed
+        to the UI (at most max_s; no lock held while waiting). True when
+        quiet."""
+        t0 = quiet_from = time.monotonic()
+        last = None
+        while not self._stop.is_set():
+            received, replayed = self.mesh.counts()
+            copies = self.mesh.copy_counts()
+            with self.lock:
+                owed = any(self._undrained(n, received, replayed)
+                           or self._owed_copies(n, copies)
+                           for n in ALL_SYSTEMS if n not in self.offline_since)
+                mark = (sum(received.values()), self.seq)
+            now = time.monotonic()
+            if mark != last or owed:
+                last, quiet_from = mark, now
+            elif now - quiet_from >= SETTLE_QUIET_S:
+                return True
+            if now - t0 >= max_s:
+                return False
+            time.sleep(0.2)
+        return False
+
     def _settle(self) -> None:
         """Before the first publish: let the queues deliver what they kept
         from before this start (a system left offline by the earlier pod,
         for one), then begin the counters after it."""
-        t0 = quiet_from = time.monotonic()
-        last, settled = None, False
-        while not self._stop.is_set():
-            received, _ = self.mesh.counts()
-            total, now = sum(received.values()), time.monotonic()
-            if total != last:
-                last, quiet_from = total, now
-            elif now - quiet_from >= SETTLE_QUIET_S:
-                settled = True
-                break
-            if now - t0 >= SETTLE_MAX_S:
-                break
-            time.sleep(0.2)
+        settled = self._wait_quiet(SETTLE_MAX_S)
         with self.lock:
             received, replayed = self.mesh.counts()
             for n in ALL_SYSTEMS:
@@ -230,9 +297,9 @@ class Hub:
             self.base_published = self.published
         kept = sum(received.values())
         if kept:
-            self.note(f"The queues delivered {kept} changes they kept from before this "
-                      f"start; the counters begin after them."
-                      + ("" if settled else " They still deliver: Reset counters once "
+            self.note(f"The queues delivered {_changes(kept)} they kept from before this "
+                      f"start; the counters begin after {'it' if kept == 1 else 'them'}."
+                      + ("" if settled else " They still deliver: Reset demo once "
                          "they are done."))
 
     # --- the new system's queue -------------------------------------------
@@ -298,15 +365,18 @@ class Hub:
         with self.lock:
             self.seq += 1
             item = {"seq": self.seq, "kind": kind, **item}
-            (self.logs if kind == "log" else self.ring).append(item)
+            (self.logs if kind == "log" else self.replays if kind == "replayed"
+             else self.ring).append(item)
 
     def note(self, text: str) -> None:
         log.info("%s", text)
         self._push("log", {"t": iso_ms(_now()), "text": text})
 
     def since(self, seq: int) -> list[dict]:
+        """The items after seq, in the order they happened."""
         with self.lock:
-            return [i for i in (*self.ring, *self.logs) if i["seq"] > seq]
+            return sorted((i for i in (*self.ring, *self.replays, *self.logs)
+                           if i["seq"] > seq), key=lambda i: i["seq"])
 
     # --- Solace callbacks (API threads) -------------------------------------
     def _sink(self, e: dict) -> None:
@@ -331,6 +401,14 @@ class Hub:
             eid, sent = ev.get("event_id"), e.get("sent")
             eid = eid if isinstance(eid, str) and eid else None
             with self.lock:
+                # (stamped with the lock: a broker replay takes its t0 before
+                # it marks the queue rebinding, so no change lately takes
+                # while it rebinds is older than its t0)
+                now = time.monotonic()
+                # the own subscription of step 2 (direct, below mdm/ only):
+                # the UI animates its copy too
+                own = self.custom.get("topic") or ""
+                custom = bool(own) and not replay and any_match([own], topic)
                 for n in who:
                     mark = self.replay_mark.get(n)
                     # (only while solace_io keeps its mark too: it drops it
@@ -339,20 +417,39 @@ class Hub:
                             and sent < mark <= time.time() * 1000 + 60_000
                             and self.mesh.replay_before.get(n) is not None):
                         continue
+                    if n in self.unbinding:
+                        self.unbinding[n].append((replay, eid, sent))
+                        continue
                     if n in self.offline_since:
+                        # (right after the unbind the ended flow may still
+                        # deliver it: then it comes off again; so does what
+                        # a flow that binds its queue all the same delivers,
+                        # DESIGN.md "Not covered")
+                        pend = self.in_flight.get(n)
+                        if (pend is not None and now - pend[2] > LATELY_S
+                                and not self.mesh.online(n)):
+                            pend = None
                         if replay:
                             if not self._delivered(n, eid, sent, self.last_copy):
                                 self.held_replay[n] += 1
+                                if pend is not None:
+                                    pend[1].append((eid, sent))
                         elif not self._delivered(n, eid, sent):
                             # (a late tap of a change delivered before the
                             # system went offline: its queue keeps nothing)
                             self.held[n] += 1
-                    elif not replay and n in self.kept_until:
+                            if pend is not None:
+                                pend[0].append((eid, sent))
+                    elif not replay and n in self.kept_until and n not in self.rebinding:
+                        # (while a broker replay binds the queue anew, lately
+                        # takes the change: _rebound counts it once it knows
+                        # whether the bind emptied the queue)
                         if self._delivered(n, eid, sent):
                             # the queue delivered it already, so all it kept
                             # came before (FIFO): the drain is over
                             self.kept_until.pop(n)
                             self.behind.pop(n, None)
+                            self.copies_until.pop(n, None)
                         else:
                             # its queue may still deliver what it kept (live
                             # changes or replays): this change waits behind
@@ -366,16 +463,26 @@ class Hub:
                             back = (last is not None and last[0] is not None
                                     and last[0] > time.time() * 1000)
                             self.behind[n] = (eid, None if back else sent)
+                    else:
+                        # online: its flow delivers it in a moment, unless
+                        # the queue goes offline first (or rebinds)
+                        self.lately[n].append((replay, eid, sent, now))
             self._push("stream", {
                 "t": iso_ms(_now()), "topic": topic, "replay": replay,
                 "entity": ev.get("entity", ""), "action": ev.get("action", ""),
                 "key": _key(ev),
                 "version": ev.get("version", 0), "event_id": ev.get("event_id", ""),
                 "by": ev.get("changed_by", ""), "size": len(e["payload"]),
-                "who": who, "payload": e["payload"].decode(errors="replace")[:2000],
+                "who": who, "custom": custom,
+                "payload": e["payload"].decode(errors="replace")[:2000],
             })
         elif kind == "delivery":
             n = e["system"]
+            if e.get("replay") and not e["topic"].startswith(REPLAY_ROOT + "/"):
+                # a delivery from the broker's replay log: the tap never sees
+                # it (the log fills only the queue), so the UI learns of it here
+                self._push("replayed", {"t": iso_ms(_now()), "system": n,
+                                        "topic": e["topic"]})
             with self.lock:
                 self.last_topic[n] = e["topic"]
                 table = (self.last_copy if e["topic"].startswith(REPLAY_ROOT + "/")
@@ -389,6 +496,18 @@ class Hub:
                         last[1].add(mid)              # the same millisecond
                     else:
                         table[n] = (sent, {mid})
+                pend = self.in_flight.get(n) if n in self.offline_since else None
+                if pend is not None and table is not None:
+                    # the queue's thread was still handling it as the flow
+                    # ended: delivered after all, not kept
+                    which = 1 if table is self.last_copy else 0
+                    key = (e.get("id"), e.get("sent"))
+                    if key in pend[which]:
+                        pend[which].remove(key)
+                        if which:
+                            self.held_replay[n] = max(0, self.held_replay[n] - 1)
+                        else:
+                            self.held[n] = max(0, self.held[n] - 1)
                 mark = self.behind.get(n)
                 if (mark and not e.get("replay") and n not in self.offline_since
                         and ((mark[0] is not None and e.get("id") == mark[0])
@@ -398,6 +517,7 @@ class Hub:
                     # (same millisecond: not enough): the queue has drained
                     self.kept_until.pop(n, None)
                     self.behind.pop(n, None)
+                    self.copies_until.pop(n, None)
         elif kind == "custom":
             with self.lock:
                 self.custom["count"] += 1
@@ -409,7 +529,8 @@ class Hub:
                 with self.lock:
                     if n not in self.offline_since:
                         self.offline_since[n] = self.published
-                        self.held[n] = self.held_replay[n] = 0
+                        # what its flow had not delivered stays on the queue
+                        self._keep(n, self._routed_lately(n, time.monotonic() - LATELY_S))
                 self.note(f"The broker ended the flow of mdd.{n} ({e.get('error')}): "
                           f"{SYSTEMS[n]['label']} is offline, its queue keeps collecting. "
                           f"Bring it online in step 3.")
@@ -464,7 +585,9 @@ class Hub:
 
     def set_traffic(self, rate: float) -> None:
         self.traffic_rate = max(0.0, min(rate, 50.0))
-        self.note(f"Live traffic {'on, %g changes/s' % self.traffic_rate if rate else 'off'}.")
+        rate = self.traffic_rate
+        self.note("Live data " + (f"on, {rate:g} change{'' if rate == 1 else 's'}/s"
+                                  if rate else "off") + ".")
 
     # --- systems ------------------------------------------------------------
     def set_online(self, name: str, online: bool) -> None:
@@ -477,29 +600,65 @@ class Hub:
             if online:
                 if name not in self.offline_since and self.mesh.online(name):
                     return
-                # unbound: its live count stays put until the bind
-                received, replayed = self.mesh.counts()
-                live0 = received.get(name, 0) - replayed.get(name, 0)
-                self.mesh.start_system(name)
                 with self.lock:
-                    waiting = 0
-                    if name in self.offline_since:
-                        waiting = self.held[name] + self.held_replay[name]
-                        # the kept changes count as routed until delivered;
-                        # an earlier mark lies in front of them now
-                        self.kept_until[name] = (max(self.kept_until.get(name, 0), live0)
-                                                 + self.held[name])
-                        self.behind.pop(name, None)
-                        self.offline_since.pop(name)
-                self.note(f"{label} is back: its queue mdd.{name} delivers the "
-                          f"{waiting} changes it kept, in order.")
+                    # unbound: its counts stay put until the bind. What the
+                    # new flow delivers before the step below is no late
+                    # delivery of the ended one (long landed by now): it
+                    # must not come off what the queue kept.
+                    received, replayed = self.mesh.counts()
+                    copies = self.mesh.copy_counts()
+                    live0 = received.get(name, 0) - replayed.get(name, 0)
+                    was_offline = name in self.offline_since
+                    self.in_flight.pop(name, None)
+                up = bound = False
+                try:
+                    self.mesh.start_system(name)
+                    bound = True
+                finally:
+                    with self.lock:
+                        # (one step with the check: an end of the new flow
+                        # handled after it takes the system offline again,
+                        # and notes so after this note)
+                        up = bound and self.mesh.online(name)
+                        if up:
+                            self._booked_online(name, label, received, replayed,
+                                                copies, live0)
+                        elif was_offline and name in self.offline_since:
+                            # (not when the end of the new flow took offline
+                            # a system that was not: _keep counted that)
+                            self._bind_failed(name, live0, copies.get(name, 0))
+                if not up:
+                    # the broker ended the new flow at once (its note comes
+                    # too, but a reset clears the log): the system stays
+                    # offline
+                    raise RuntimeError(f"the broker ended the flow of mdd.{name} right "
+                                       f"after the bind: {self.mesh.end_reason(name)}")
             else:
                 if name in self.offline_since:
+                    # booked offline already. A flow bound all the same (a
+                    # broker replay bound the queue again as the broker
+                    # ended the old flow; DESIGN.md, "Not covered") goes, so
+                    # that "Bring online" binds the queue anew and books
+                    # what it kept
+                    if self.mesh.online(name):
+                        self.mesh.stop_system(name)
+                        self.note(f"{label} is offline. Its durable queue keeps collecting "
+                                  f"its slice.")
                     return
-                self.mesh.stop_system(name)
+                # A change routed just before or while the flow unbinds is
+                # kept by the queue unless the flow still delivered it: the
+                # taps of that moment are counted once the unbind is over.
                 with self.lock:
-                    self.offline_since[name] = self.published
-                    self.held[name] = self.held_replay[name] = 0
+                    self.unbinding[name] = self._routed_lately(
+                        name, time.monotonic() - LATELY_S)
+                try:
+                    self.mesh.stop_system(name)
+                    time.sleep(UNBIND_SETTLE_S)
+                finally:
+                    with self.lock:
+                        taps = self.unbinding.pop(name, [])
+                        self.offline_since[name] = self.published
+                        self._keep(name, taps)
                 self.note(f"{label} is offline. Its durable queue keeps collecting its slice.")
 
     def set_custom(self, topic: str) -> None:
@@ -518,7 +677,8 @@ class Hub:
         with self.lock:
             received, replayed = self.mesh.counts()
             return max(0, OFFLINE_KEEP_MAX - self.held[n] - self.held_replay[n]
-                       - self._undrained(n, received, replayed))
+                       - self._undrained(n, received, replayed)
+                       - self._owed_copies(n, self.mesh.copy_counts()))
 
     def _delivered(self, n: str, event_id, sent, table=None) -> bool:
         """Whether the queue of n delivered this live change already: it
@@ -535,6 +695,151 @@ class Hub:
             return True    # (Nisshi copies of one change share its id: same ms only)
         return (sent is not None and last[0] is not None and last[0] > sent
                 and last[0] <= time.time() * 1000)   # not after a clock step back
+
+    def _booked_online(self, n: str, label: str, received: dict, replayed: dict,
+                       copies: dict, live0: int) -> None:
+        """The new flow of n is up: book it ("Bring online"; received,
+        replayed, copies, live0: the counts before the bind) and note what
+        its queue delivers first: what it still owed from before, and the
+        changes it kept while offline (call with the lock)."""
+        waiting = self._undrained(n, received, replayed) + self._owed_copies(n, copies)
+        if n in self.offline_since:
+            waiting += self.held[n] + self.held_replay[n]
+            # the kept changes count as routed until delivered; an earlier
+            # mark lies in front of them now
+            self.kept_until[n] = max(self.kept_until.get(n, 0), live0) + self.held[n]
+            self.copies_until[n] = (max(self.copies_until.get(n, 0), copies.get(n, 0))
+                                    + self.held_replay[n])
+            self.behind.pop(n, None)
+            self.offline_since.pop(n)
+        self.note(f"{label} is back: its queue mdd.{n} delivers the "
+                  f"{_changes(waiting)} it kept, in order." if waiting else
+                  f"{label} is back: its queue mdd.{n} kept nothing meanwhile, "
+                  f"so it goes on with the next change.")
+
+    def _bind_failed(self, n: str, live0: int, cop0: int) -> None:
+        """The broker ended the new flow of offline system n before "Bring
+        online" booked it (live0, cop0: its live and copy counts before the
+        bind). What its queue kept goes on counting by kept_until and
+        copies_until, as after a booking: what that flow delivered comes
+        off as the mesh counts it, also when the count lands only after
+        this (first what a drain still owed, then the kept changes: FIFO).
+        A change whose tap comes only after this comes off again (call
+        with the lock)."""
+        self.kept_until[n] = max(self.kept_until.get(n, 0), live0) + self.held[n]
+        self.copies_until[n] = (max(self.copies_until.get(n, 0), cop0)
+                                + self.held_replay[n])
+        self.held[n] = self.held_replay[n] = 0
+        self.in_flight[n] = ([], [], time.monotonic())
+
+    def _owed_copies(self, n: str, copies: dict) -> int:
+        """The Nisshi copies the queue of n kept and has not delivered yet
+        since "Bring online", by its copy count (call with the lock)."""
+        return max(0, self.copies_until.get(n, 0) - copies.get(n, 0))
+
+    def _keep(self, n: str, taps) -> None:
+        """n goes offline: of these taps (replay, event id, sender time)
+        routed to its queue, what its flow has not delivered counts as kept
+        (held, held_replay). One of them whose delivery still lands (its
+        queue's thread was handling it as the flow ended) comes off again,
+        as does one the tap brings in the LATELY_S after. What a drain
+        still owed from "Bring online" goes on counting by kept_until and
+        copies_until (call with the lock)."""
+        live = [(eid, sent) for rep, eid, sent in taps
+                if not rep and not self._delivered(n, eid, sent)]
+        copies = [(eid, sent) for rep, eid, sent in taps
+                  if rep and not self._delivered(n, eid, sent, self.last_copy)]
+        self.held[n], self.held_replay[n] = len(live), len(copies)
+        self.in_flight[n] = (live, copies, time.monotonic())
+
+    def _rebound(self, n: str, t0: float, reason) -> tuple[bool, bool]:
+        """The accounting after a broker replay into the queue of online
+        system n, begun at the monotonic time t0, in one step with the end
+        of rebinding (call with the lock). While the queue rebound, the tap
+        put what it routed there in lately. reason: None when the broker
+        accepted the replay, else why not (a replay that failed with an
+        error counts as refused). Returns (ended, unbound): the broker
+        accepted the replay but ended the flow; it refused it and the
+        queue could not be bound again."""
+        if reason is None:
+            received, replayed, seen = self.mesh.counts_seen(n)
+            live = received.get(n, 0) - replayed.get(n, 0)
+            # The queue starts over: of the kept changes the last reset left
+            # behind (base_held), only those delivered since (they come
+            # first) still count; the rest is gone.
+            since = live - (self.base[n] - self.base_replayed[n])
+            self.base_held[n] = min(self.base_held[n], max(0, since))
+            # The replay log fills the queue: live changes routed from now on
+            # wait behind it, as behind kept ones, and so do those routed
+            # while it rebound and sent after its bind (before it: the bind
+            # emptied them from the queue, the log brings them again). A
+            # flow the broker ended at once took them as kept already.
+            self.behind.pop(n, None)
+            self.copies_until.pop(n, None)
+            self._drain_behind(n, live, t0, seen=seen)
+            mark = self.mesh.replay_before.get(n)
+            if mark is not None:
+                self.replay_mark[n] = mark
+            return not self.mesh.online(n), False
+        if not self.mesh.online(n):
+            # refused, and the queue could not be bound again: it keeps
+            # collecting, as for "Take offline", with what was routed to it
+            # since the attempt began (and just before)
+            if n not in self.offline_since:
+                self.offline_since[n] = self.published
+                self._keep(n, self._routed_lately(n, t0 - LATELY_S))
+            return False, True
+        if n in self.kept_until:
+            # refused and bound again: the queue was not emptied, so its
+            # drain goes on, with the live changes routed meanwhile behind
+            # it; the Nisshi copies routed to it stay on record (a "Take
+            # offline" or the end of its flow counts those not delivered).
+            # (From the live count if more: a drain that is over keeps its
+            # entry until the next tap, and what the flow delivered while
+            # the queue rebound is delivered, not owed.)
+            received, replayed, seen = self.mesh.counts_seen(n)
+            live = received.get(n, 0) - replayed.get(n, 0)
+            self._drain_behind(n, max(self.kept_until[n], live), t0, keep_copies=True,
+                               seen=seen)
+        return False, False
+
+    def _drain_behind(self, n: str, until: int, since: float,
+                      keep_copies: bool = False, seen=()) -> None:
+        """The drain of n owes up to the live count `until`, and then the
+        live changes routed to it from the monotonic time `since` on that
+        it has not delivered yet; the newest of them ends it (keep_copies:
+        see _routed_lately; seen: the keys of the live deliveries the mesh
+        counted, taken with `until`: a delivery is counted before its sink
+        runs, so one that `until` holds may not be known here yet; call
+        with the lock)."""
+        waiting = [(eid, sent) for rep, eid, sent
+                   in self._routed_lately(n, since, keep_copies)
+                   if not rep and (eid, sent) not in seen
+                   and not self._delivered(n, eid, sent)]
+        self.kept_until[n] = until + len(waiting)
+        if waiting:
+            last = self.last_live.get(n)
+            back = (last is not None and last[0] is not None
+                    and last[0] > time.time() * 1000)
+            self.behind[n] = (waiting[-1][0], None if back else waiting[-1][1])
+
+    def _routed_lately(self, n: str, since: float, keep_copies: bool = False) -> list:
+        """The taps (replay, event id, sender time) the queue of n may still
+        hold of what was routed to it, online, from the monotonic time
+        `since` on: not those sent before the mark of a broker replay bound
+        since (its bind emptied the queue; the replay log brings them
+        again). Their record goes: n goes offline, or a drain takes them
+        over. With keep_copies (a queue that was not emptied) the drain
+        takes over only the live changes routed since: the Nisshi copies
+        and the taps before `since` stay on record (call with the lock)."""
+        mark = self.mesh.replay_before.get(n)
+        taps = [x[:3] for x in self.lately[n] if x[3] >= since
+                and (mark is None or x[2] is None or x[2] >= mark)]
+        rest = ([x for x in self.lately[n] if x[0] or x[3] < since]
+                if keep_copies else [])
+        self.lately[n].clear()
+        self.lately[n].extend(rest)
+        return taps
 
     def _undrained(self, n: str, received: dict, replayed: dict) -> int:
         """Changes the queue of n kept and has not delivered yet since
@@ -558,6 +863,162 @@ class Hub:
             self.base_published = self.published
             self.custom["count"] = 0
         self.note("Counters reset (UI only; queues, topics and tables are untouched).")
+
+    def offboard(self) -> tuple[list[str], list[str]]:
+        """Undo step 4: the new system's subscriptions leave mdd.new-system
+        and its row goes. The queue stays bound, as at start, so it can
+        deliver what it still holds and nothing new reaches it. Returns
+        (removed, left): the subscriptions that left the queue and those
+        still on it (both empty: nothing to remove)."""
+        self._require_ready()
+        with self.lock:
+            job = self.jobs.get("onboard")
+            if job and job.get("state") == "running":
+                raise RuntimeError("the onboarding still runs; try again once it is done")
+        with self.bind_lock:
+            self._require_ready()
+            subs = list(self.new_subs)
+            if not subs and not self.mesh.new_left:
+                return [], []
+            try:
+                self._set_new_subs([])
+            finally:
+                with self.lock:
+                    if self.new_subs != subs:
+                        # the row goes: its counters start over at the
+                        # next onboarding (not when nothing was removed)
+                        received, replayed = self.mesh.counts()
+                        self._baseline(NEW_SYSTEM, received, replayed)
+                        self.last_topic[NEW_SYSTEM] = ""
+                    # (an onboarding started meanwhile keeps its job: it
+                    # runs after this, the last command wins)
+                    job = self.jobs.get("onboard")
+                    if not self.new_subs and not (job and job.get("state") == "running"):
+                        self.jobs.pop("onboard", None)
+            left = list(self.mesh.new_left)
+        gone = [t for t in subs if t not in left]
+        if gone:
+            self.note(f"New system removed: {', '.join(gone)} left mdd.{NEW_SYSTEM}. "
+                      f"Onboard it again in step 4.")
+        if left:
+            self.note(f"Not removed from mdd.{NEW_SYSTEM} yet: {', '.join(left)}; "
+                      f"the next reset and the next stop try again.")
+        return gone, left
+
+    def reset_demo(self) -> int:
+        """Back to the start of the demo script: live data off, every
+        system online, no new system, no own subscription, the counters
+        at zero, the stream and the log empty. The data stays: topics,
+        Delta tables and the history are never reset. Returns the
+        reset_seq it set (the page that asked applies it at once). The
+        other commands are refused meanwhile (require_no_reset): live
+        data started during its quiet wait would never let it end."""
+        self._require_ready()
+        with self.lock:
+            if self.resetting:
+                raise RuntimeError("a reset already runs")
+            self.resetting = True
+        try:
+            # the commands that got in before it end first; a replay or an
+            # onboarding one of them started is a job: no reset meanwhile
+            self._wait_commands(SETTLE_MAX_S)
+            with self.lock:
+                busy = sorted(k for k, j in self.jobs.items()
+                              if j.get("state") == "running")
+            if busy:
+                what = {"onboard": "onboarding"}.get(busy[0], busy[0])
+                raise RuntimeError(f"the {what} still runs; reset once it is done")
+            return self._reset_demo()
+        finally:
+            with self.lock:
+                self.resetting = False
+
+    def require_no_reset(self) -> None:
+        """For the jobs (in _job, with their busy check); the commands of
+        the page go through command_gate."""
+        if self.resetting:
+            raise RuntimeError("the demo resets; try again in a moment")
+
+    @contextmanager
+    def command_gate(self):
+        """Around each command of the page except reset-demo: refused while
+        reset_demo runs, which first waits for those that got in before it
+        (not for reset_demo's own calls: they do not pass here)."""
+        with self.lock:
+            self.require_no_reset()
+            self.inflight += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.inflight -= 1
+
+    def _wait_commands(self, max_s: float) -> None:
+        """Until the commands of the page that got in before the reset are
+        done (at most max_s), so it sees what they did."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < max_s:
+            with self.lock:
+                if not self.inflight:
+                    return
+            time.sleep(0.02)
+        log.warning("reset demo: commands of the page still run after %.0f s", max_s)
+
+    def _reset_demo(self) -> int:
+        done, failed = [], []
+
+        def attempt(what: str, fn, *args):
+            # one part failing (a bind the broker refuses) leaves the others
+            try:
+                return True, fn(*args)
+            except Exception as e:  # noqa: BLE001 - reported in the note
+                log.warning("reset demo: %s: %s", what, e)
+                failed.append(f"{what} ({type(e).__name__}: {why(e)})")
+                return False, None
+
+        if self.traffic_rate:
+            self.traffic_rate = 0.0
+            done.append("live data off")
+        back = [n for n in SYSTEMS if n in self.offline_since or not self.mesh.online(n)]
+        back = [n for n in back
+                if attempt(f"{SYSTEMS[n]['label']} online", self.set_online, n, True)[0]]
+        if back:
+            done.append("back online: " + ", ".join(SYSTEMS[n]["label"] for n in back)
+                        + (" (its queue delivers" if len(back) == 1 else " (each queue delivers")
+                        + " what it kept)")
+        ok, res = attempt("new system removed", self.offboard)
+        if ok:
+            gone, left = res
+            if gone:
+                done.append("new system removed")
+            if left:
+                failed.append(f"subscriptions left on mdd.{NEW_SYSTEM}: {', '.join(left)} "
+                              f"(the next reset and the next stop try again)")
+        if self.custom.get("topic") and attempt("own subscription removed",
+                                                self.set_custom, "")[0]:
+            done.append("own subscription removed")
+        # What the queues still deliver (the changes a system kept while
+        # offline, the rest of a broker replay, the last live changes) must
+        # not count after the zero: wait until they are quiet.
+        quiet = self._wait_quiet(SETTLE_MAX_S)
+        with self.lock:
+            received, replayed = self.mesh.counts()
+            for n in ALL_SYSTEMS:
+                self._baseline(n, received, replayed)
+            self.base_published = self.published
+            self.custom["count"] = 0
+            for k in [k for k, j in self.jobs.items() if j.get("state") != "running"]:
+                del self.jobs[k]
+            self.ring.clear()
+            self.replays.clear()
+            self.logs.clear()
+            self.reset_seq = seq = self.seq
+        self.note("Demo reset: " + "; ".join([*done, "counters at zero"]) + ". Topics, "
+                  "Delta tables and the history are untouched."
+                  + (" Not done: " + "; ".join(failed) + "." if failed else "")
+                  + ("" if quiet else " The queues still deliver: Reset demo again once "
+                     "they are done."))
+        return seq
 
     # --- onboarding (demo step 4) ---------------------------------------------
     def onboard(self, subscriptions: list) -> None:
@@ -592,9 +1053,10 @@ class Hub:
                         received, replayed = self.mesh.counts()
                         self._baseline(NEW_SYSTEM, received, replayed)
                         self.last_topic[NEW_SYSTEM] = ""
-        self.note(f"New system bootstrapped {current} current records from the compacted "
-                  f"topics ({read} records read, not the {changes} changes of the full "
-                  f"log) in {job['seconds']} s, and is live on {', '.join(subs)}.")
+        self.note(f"New system bootstrapped {_count(current, 'current record')} from the "
+                  f"compacted topics ({_count(read, 'record')} read, not the "
+                  f"{_changes(changes)} of the full log) in {job['seconds']} s, and is live "
+                  f"on {', '.join(subs)}.")
 
     # --- replay (demo step 5) -----------------------------------------------------
     def replay(self, system: str, start: datetime, tier: str) -> None:
@@ -605,10 +1067,13 @@ class Hub:
         if start > _now():
             raise ValueError("start lies in the future")
         self._require_ready()
-        if tier == "broker" and not self.mesh.online(system):
+        with self.lock:
+            rebinding = system in self.rebinding   # (a replay runs: _job says so)
+        if tier == "broker" and not rebinding and not self.mesh.online(system):
             raise ValueError(f"{SYSTEMS[system]['label']} is offline: a broker replay "
                              f"restarts its queue and would drop the changes it keeps. "
-                             f"Bring it online first, or replay from Nisshi.")
+                             f"Bring it online and let it catch up first, or replay "
+                             f"from Nisshi.")
         self._job("replay", self._replay, system, start, tier)
 
     def _replay(self, job: dict, system: str, start: datetime, tier: str) -> None:
@@ -618,53 +1083,73 @@ class Hub:
             # A broker replay first empties the queue: never for a system
             # whose queue keeps changes (offline), so checked and bound in
             # one step against a concurrent "Take offline".
-            unbound = False
+            unbound = ended = False
+            owed = 0
+            t0 = time.monotonic()
             with self.bind_lock:
                 self._require_ready()
                 online = self.mesh.online(system)
-                reason = (self.mesh.replay_system(system, start) if online else
-                          "offline: a broker replay would empty the queue it keeps")
-                if reason is None:
+                reason, failed, error = None, True, None
+                try:   # (from here on, whatever stops it, the finally ends rebinding)
+                    if online:
+                        with self.lock:
+                            self.rebinding.add(system)   # (not offline for the UI)
+                            # what a queue still catching up has to deliver
+                            # of what it kept: an accepted replay's bind
+                            # empties it (less what the flow delivers before
+                            # its unbind)
+                            received, replayed = self.mesh.counts()
+                            copies = self.mesh.copy_counts()
+                            owed = (self._undrained(system, received, replayed)
+                                    + self._owed_copies(system, copies))
+                    reason = (self.mesh.replay_system(system, start) if online else
+                              "offline: a broker replay would empty the queue it keeps")
+                    failed = False
+                except Exception as e:  # noqa: BLE001 - the replay fails with it below
+                    error = e
+                finally:
                     with self.lock:
-                        # The queue starts over: of the kept changes the last
-                        # reset left behind (base_held), only those delivered
-                        # since (they come first) still count; the rest is gone.
-                        received, replayed = self.mesh.counts()
-                        since = ((received.get(system, 0) - replayed.get(system, 0))
-                                 - (self.base[system] - self.base_replayed[system]))
-                        self.base_held[system] = min(self.base_held[system], max(0, since))
-                        # the replay log fills the queue: live changes routed
-                        # meanwhile wait behind it, as behind kept ones
-                        self.kept_until[system] = (received.get(system, 0)
-                                                   - replayed.get(system, 0))
-                        self.behind.pop(system, None)
-                        mark = self.mesh.replay_before.get(system)
-                        if mark is not None:
-                            self.replay_mark[system] = mark
-                elif online and not self.mesh.online(system):
-                    # refused, and the queue could not be bound again: it
-                    # keeps collecting, as for "Take offline"
-                    with self.lock:
-                        if system not in self.offline_since:
-                            self.offline_since[system] = self.published
-                            self.held[system] = self.held_replay[system] = 0
-                    unbound = True
+                        # (one step: the tap's next change counts as before)
+                        self.rebinding.discard(system)
+                        if online:
+                            # (a replay that failed with an error counts as
+                            # refused: its queue is bound again, or offline)
+                            ended, unbound = self._rebound(
+                                system, t0, "failed" if failed else reason)
             if unbound:
-                self.note(f"mdd.{system} could not be bound again after the refused replay: "
+                # (refused: the broker said no; failed: the bind, or an error)
+                said = ("refused" if not failed and reason.startswith("replay refused")
+                        else "failed")
+                self.note(f"mdd.{system} could not be bound again after the {said} replay: "
                           f"{label} is offline, its queue keeps collecting. Bring it online "
                           f"in step 3.")
+            if error is not None:
+                raise error
             if reason is None:
                 job.update(tier="broker")
+                if ended:
+                    raise RuntimeError(f"the broker ended the replay flow of mdd.{system} once "
+                                       f"the replay began ({self.mesh.end_reason(system)}); "
+                                       f"{label} is offline"
+                                       + (f"; its queue still had up to {_changes(owed)} it "
+                                          f"kept to deliver, which the replay's bind dropped"
+                                          if owed else ""))
                 self.note(f"Broker replay: the replay log of VPN {self.s.solace_vpn} "
                           f"re-delivers every change since {iso_ms(start)} that {label} "
-                          f"subscribes to.")
+                          f"subscribes to."
+                          + (f" Its queue still had up to {_changes(owed)} it kept to "
+                             f"deliver: the replay emptied it first, and the log brings "
+                             f"back only the changes since then." if owed else ""))
                 return
             job.update(broker=reason)
             if tier == "broker":
                 raise RuntimeError(reason)
             if online:
-                self.note(f"Replay log does not reach back to {iso_ms(start)} ({reason}); "
-                          f"Nisshi takes over.")
+                # (only sub code 143 says the start lies before the log)
+                self.note((f"Replay log does not reach back to {iso_ms(start)}"
+                           if reason.endswith("(143)") else
+                           f"Broker log not used for the replay from {iso_ms(start)}")
+                          + f" ({reason}); Nisshi takes over.")
             else:
                 self.note(f"{label} is offline: a broker replay would empty the queue that "
                           f"keeps its changes, so Nisshi replays into it; the queue holds "
@@ -708,21 +1193,24 @@ class Hub:
         if stopped_at is not None:
             resume = iso_ms(datetime.fromtimestamp(stopped_at / 1000, timezone.utc))
             job.update(capped=True, resume=resume, cap=OFFLINE_KEEP_MAX)
-            self.note(f"Nisshi replay stopped at {resume} after {sent} changes: while {label} "
+            self.note(f"Nisshi replay stopped at {resume} after {_changes(sent)}: while {label} "
                       f"is offline, a replay fills its queue only up to about "
                       f"{OFFLINE_KEEP_MAX:,} changes (what it keeps already counts), so room "
                       f"for the live changes of the outage stays. Bring {label} online, then "
                       f"replay again from that day (\"A date...\").")
             return
-        self.note(f"Nisshi replay: {sent} of {scanned} changes since {iso_ms(start)} "
-                  f"matched {label} and were re-published to {REPLAY_ROOT}/{system}/>.")
+        self.note(f"Nisshi replay: {sent:,} of {_changes(scanned)} since {iso_ms(start)} "
+                  f"matched {label} and {'was' if sent == 1 else 'were'} re-published to "
+                  f"{REPLAY_ROOT}/{system}/>.")
 
     # --- jobs -------------------------------------------------------------------
     def _job(self, kind: str, fn, *args) -> None:
+        one, name = JOB_NAMES.get(kind, (f"a {kind}", kind.capitalize()))
         with self.lock:
+            self.require_no_reset()   # (checked with its busy check: one lock)
             cur = self.jobs.get(kind)
             if cur and cur.get("state") == "running":
-                raise RuntimeError(f"a {kind} is already running")
+                raise RuntimeError(f"{one} is already running")
             job = {"state": "running", "started": iso_ms(_now())}
             self.jobs[kind] = job
 
@@ -732,7 +1220,14 @@ class Hub:
                 job["state"] = "done"
             except Exception as e:  # noqa: BLE001
                 job.update(state="failed", error=f"{type(e).__name__}: {why(e)}")
-                self.note(f"{kind.capitalize()} failed: {job['error']}")
+                self.note(f"{name} failed: {job['error']}")
+            finally:
+                # an exit of another kind must not leave it running for good
+                # (no later job of its kind, no Reset demo); its note stands
+                # for those it skipped
+                if job.get("state") == "running":
+                    job.update(state="failed", error="interrupted")
+                    self.note(f"{name} failed: interrupted")
         threading.Thread(target=run, name=kind, daemon=True).start()
 
     # --- install smoke test (install.sh, last step) --------------------------------
@@ -837,8 +1332,8 @@ class Hub:
             prev = self.compaction.get(topic)
             if prev and st["records"] < prev["records"] and st["high"] >= prev["high"]:
                 self.sweeps[topic] = iso_ms(_now())
-                self.note(f"Compaction sweep seen on {topic}: {prev['records']} -> "
-                          f"{st['records']} records for {st['keys']} keys.")
+                self.note(f"Compaction sweep seen on {topic}: {prev['records']:,} -> "
+                          f"{st['records']:,} records for {st['keys']:,} keys.")
             st["last_sweep"] = self.sweeps.get(topic)
             out[topic] = st
         with self.lock:
@@ -862,6 +1357,7 @@ class Hub:
     def snapshot(self) -> dict:
         with self.lock:
             received, replayed = self.mesh.counts()
+            copies = self.mesh.copy_counts()
             systems = []
             deliveries = naive = 0
             for n in ALL_SYSTEMS:
@@ -883,10 +1379,10 @@ class Hub:
                     "subscriptions": (SYSTEMS[n]["subscriptions"] if n in SYSTEMS
                                       else self.new_subs),
                     "queue": f"mdd.{n}",
-                    "online": self.mesh.online(n),
+                    "online": self.mesh.online(n) or n in self.rebinding,
                     "received": got,
                     "replayed": rep,
-                    "backlog": held + held_rep + undrained,
+                    "backlog": held + held_rep + undrained + self._owed_copies(n, copies),
                     "needed": needed,
                     "published": pub,
                     "last_topic": self.last_topic.get(n, ""),
@@ -909,5 +1405,6 @@ class Hub:
                 "jobs": {k: dict(v) for k, v in self.jobs.items()},
                 "catalog": ({"materials": len(self.catalog.materials),
                              "sites": len(self.catalog.sites)} if self.catalog else None),
+                "reset_seq": self.reset_seq,
                 "now": iso_ms(_now()),
             }

@@ -31,6 +31,20 @@ from .config import NEW_SYSTEM, REPLAY_ROOT, SYSTEMS, Settings
 
 log = logging.getLogger("mdd.solace")
 COUNTED_KEEP = 1024   # per system, see Mesh.counted
+# How long a replay bind waits before it counts as accepted: the broker
+# (10.25) may bind the flow and end it a moment later (seen: 2 ms) when
+# the start lies before its replay log (sub code 143), instead of
+# refusing the bind.
+REPLAY_SETTLE_S = 1.0
+# How long start_system waits for the broker's reason when the receiver
+# refuses receive_async because its flow has just ended.
+ENDED_WAIT_S = 2.0
+# Sub codes with which the broker refuses a replay before it replays
+# anything (10.25 binds the flow first and ends it at once for 143). Any
+# other end of a replay flow comes after the replay began (140 trimmed,
+# 142 cancelled, 145 log modified, 149 failed, ...).
+REFUSED_AT_START = frozenset({133, 134, 135, 136, 137, 138, 139, 143, 146, 147,
+                              156, 157, 158})
 Sink = Callable[[dict], None]
 
 
@@ -47,6 +61,15 @@ def why(e) -> str:
     text = info.get("error_info_contents") or info.get("sub_code") or "error"
     code = info.get("error_info_sub_code")
     return f"{text} ({code})" if code not in (None, 0) else str(text)
+
+
+def _sub_code(e) -> int | None:
+    """The sub code of an API error (143 for a start before the replay
+    log), else None."""
+    args = getattr(e, "args", ())
+    info = args[0] if args and isinstance(args[0], dict) else {}
+    code = info.get("error_info_sub_code", getattr(e, "sub_code", None))
+    return code if isinstance(code, int) else None
 
 
 def _message_id(message) -> str | None:
@@ -97,16 +120,39 @@ class _Handler(MessageHandler):
         self.mesh._on_message(self.system, message)
 
 
+class ReplayEnded(Exception):
+    """The broker bound a replay flow, then ended it at once: the replay
+    was refused after all (sub code 143: the start lies before the log)."""
+
+    def __init__(self, cause):
+        super().__init__(why(cause))
+        self.cause = cause
+
+
+class BindEnded(PubSubPlusClientError):
+    """The broker ended a new flow before it was in use: the bind failed,
+    and the caller says so (nothing else reports it)."""
+
+    def __init__(self, cause):
+        super().__init__(why(cause), _sub_code(cause))
+        self.cause = cause
+
+
 class _Down(TerminationNotificationListener):
-    """The broker ended the flow of a system queue (a replay that failed
-    midway, the queue shut down, a rebind after a reconnect that failed).
-    Not called for the app's own terminate()."""
+    """The broker ended the flow of a system queue (a replay it refused
+    after the bind or that failed midway, the queue shut down, a rebind
+    after a reconnect that failed). Not called for the app's own
+    terminate()."""
 
     def __init__(self, mesh: "Mesh", system: str, receiver):
         self.mesh, self.system, self.receiver = mesh, system, receiver
+        self.cause = None
+        self.ended = threading.Event()
 
     def on_termination(self, event):
-        self.mesh._on_flow_down(self.system, self.receiver, event)
+        self.cause = getattr(event, "cause", None)
+        self.ended.set()
+        self.mesh._on_flow_down(self.system, self.receiver, self.cause)
 
 
 class Mesh:
@@ -129,6 +175,8 @@ class Mesh:
         # bind empties the queue, so what it delivers afterwards with an
         # older sender timestamp comes from the replay log
         self.replay_before: dict[str, int] = {}
+        # system -> the listener of its last flow (end_reason)
+        self.downs: dict[str, _Down] = {}
         # system -> (event id, sender time) of the live deliveries counted
         # last, oldest first: a delivery whose ack did not reach the broker
         # comes again with the next bind, flagged redelivered. That is the
@@ -145,6 +193,8 @@ class Mesh:
         self.stats = {"published": 0, "persisted": 0, "failed": 0,
                       "received": {n: 0 for n in [*SYSTEMS, NEW_SYSTEM]},
                       "replayed": {n: 0 for n in [*SYSTEMS, NEW_SYSTEM]},
+                      # the Nisshi copies among the replayed (mdd-replay/)
+                      "copies": {n: 0 for n in [*SYSTEMS, NEW_SYSTEM]},
                       "custom": 0}
 
     # --- connection ----------------------------------------------------
@@ -199,6 +249,20 @@ class Mesh:
         """Copies of the received and the replayed counters, taken together."""
         with self.lock:
             return dict(self.stats["received"]), dict(self.stats["replayed"])
+
+    def counts_seen(self, name: str) -> tuple[dict, dict, set]:
+        """counts(), and with them the keys (event id, sender time) of the
+        live deliveries of mdd.<name> counted last: a delivery is counted
+        before its sink runs, so the hub may not know one of them yet."""
+        with self.lock:
+            return (dict(self.stats["received"]), dict(self.stats["replayed"]),
+                    set(self.counted.get(name, {})))
+
+    def copy_counts(self) -> dict:
+        """A copy of the counter of the Nisshi copies received (mdd-replay/):
+        the replayed one also counts what a broker replay delivers."""
+        with self.lock:
+            return dict(self.stats["copies"])
 
     # --- publishing ----------------------------------------------------
     def publish(self, topic: str, payload: bytes, event_id: str,
@@ -261,6 +325,8 @@ class Mesh:
             self.stats["received"][system] += 1
             if replay:
                 self.stats["replayed"][system] += 1
+                if topic.startswith(REPLAY_ROOT + "/"):
+                    self.stats["copies"][system] += 1
         # sender time and message id (the change's event id): the hub sees
         # by them when a queue has delivered the changes counted ahead
         self.sink({"kind": "delivery", "system": system, "topic": topic,
@@ -270,24 +336,70 @@ class Mesh:
         """Bind the queue mdd.<name> (an optional replay starts first).
         A plain bind keeps the mark of an earlier broker replay: its queue
         may still hold part of that replay (a rebind after "Take offline",
-        for one), and live changes are newer than the mark anyway."""
+        for one), and live changes are newer than the mark anyway. The
+        broker may end the new flow before it is registered (10.25 binds a
+        replay from before its log and ends it 2 ms later, sub code 143):
+        see _ended. The queue is unbound then."""
         self.stop_system(name)
         b = (self.service.create_persistent_message_receiver_builder()
              .with_message_auto_acknowledgement())
         if replay is not None:
             b = b.with_message_replay(replay)
         r = b.build(Queue.durable_exclusive_queue(f"mdd.{name}"))
-        r.set_termination_notification_listener(_Down(self, name, r))
-        if replay is not None:
-            with self.lock:
+        down = _Down(self, name, r)
+        r.set_termination_notification_listener(down)
+        with self.lock:
+            self.downs[name] = down
+            if replay is not None:
                 self.replay_before[name] = int(time.time() * 1000)
         r.start()
         if replay is not None:
+            # Accepted, or ended right after the bind (REPLAY_SETTLE_S)?
+            # Until receive_async the receiver keeps what arrives.
+            if down.ended.wait(REPLAY_SETTLE_S):
+                self._ended(name, down, replay, clear_copies=True)
+                return
             with self.lock:
                 self.copies[name].clear()   # accepted: the bind emptied the queue
-        r.receive_async(_Handler(self, name))
+        try:
+            r.receive_async(_Handler(self, name))
+        except PubSubPlusClientError:
+            # refused because the flow has just ended: its listener brings
+            # the broker's reason a moment later
+            if not down.ended.wait(ENDED_WAIT_S):
+                try:
+                    r.terminate(0)   # (no flow of ours may stay on the queue)
+                except PubSubPlusClientError as e:
+                    log.warning("unbind mdd.%s: %s", name, e)
+                raise
+            self._ended(name, down, replay)
+            return
         with self.lock:
-            self.receivers[name] = r
+            ended = down.ended.is_set()
+            if not ended:
+                self.receivers[name] = r
+        if ended:
+            self._ended(name, down, replay)
+
+    def _ended(self, name: str, down: "_Down", replay, clear_copies: bool = False) -> None:
+        """The broker ended the new flow of mdd.<name> before start_system
+        registered it, so _on_flow_down stayed silent. A plain bind failed
+        (BindEnded). A replay was refused before it replayed anything
+        (ReplayEnded), or it began and failed: then it counts as accepted,
+        its mark stays (the copies it left on the queue are replays) and
+        the end is reported as for any flow the broker ends. clear_copies:
+        the bind emptied the queue and nothing was delivered since (after
+        receive_async, the copies just counted must stay known: they come
+        again, unacknowledged, with the next bind)."""
+        if replay is None:
+            raise BindEnded(down.cause)
+        if _sub_code(down.cause) in REFUSED_AT_START:
+            raise ReplayEnded(down.cause)
+        if clear_copies:
+            with self.lock:
+                self.copies[name].clear()
+        log.warning("mdd.%s: the broker ended the replay flow: %s", name, down.cause)
+        self.sink({"kind": "flow-down", "system": name, "error": why(down.cause)})
 
     def stop_system(self, name: str) -> None:
         with self.lock:
@@ -303,19 +415,40 @@ class Mesh:
             r = self.receivers.get(name)
         return r is not None and not r.is_terminated()
 
-    def _on_flow_down(self, name: str, receiver, event) -> None:
+    def end_reason(self, name: str, timeout: float = ENDED_WAIT_S) -> str:
+        """Why the broker ended the last flow bound to mdd.<name>: its
+        listener may still be on its way (at most timeout)."""
+        with self.lock:
+            down = self.downs.get(name)
+        if down is None or not down.ended.wait(timeout):
+            return "no reason given yet"
+        return why(down.cause)
+
+    def _on_flow_down(self, name: str, receiver, cause) -> None:
         with self.lock:
             gone = self.receivers.get(name) is receiver
             if gone:
                 del self.receivers[name]
         if gone:
-            log.warning("mdd.%s: the broker ended the flow: %s", name, event.cause)
-            self.sink({"kind": "flow-down", "system": name, "error": why(event.cause)})
+            log.warning("mdd.%s: the broker ended the flow: %s", name, cause)
+            self.sink({"kind": "flow-down", "system": name, "error": why(cause)})
+
+    def _restore_mark(self, name: str, prev) -> None:
+        """The replay mark of mdd.<name> as before a replay that did not go
+        through (prev: the mark then, None for none)."""
+        with self.lock:
+            if prev is None:
+                self.replay_before.pop(name, None)
+            else:
+                self.replay_before[name] = prev
 
     def replay_system(self, name: str, start: datetime | None) -> str | None:
-        """Client-initiated replay into mdd.<name>; None on success, else
-        the reason (for example sub code 143: start before the log). A
-        refused replay binds the queue again only when it was bound."""
+        """Client-initiated replay into mdd.<name>; None when the broker
+        accepted it (also when it ended the flow after the replay began:
+        then the system is offline, see _ended), else the reason (for
+        example sub code 143: start before the log, as an error of the
+        bind or as the end of the flow right after it). A refused replay
+        binds the queue again only when it was bound."""
         strategy = (ReplayStrategy.all_messages() if start is None
                     else ReplayStrategy.time_based(start))
         was_online = self.online(name)
@@ -324,24 +457,38 @@ class Mesh:
         try:
             self.start_system(name, strategy)
             return None
+        except ReplayEnded as e:
+            log.info("replay into mdd.%s ended right after the bind: %s", name, e)
+            reason = f"replay refused: {e}"
         except MessageReplayError as e:
             log.info("replay into mdd.%s refused: %s", name, e)
             reason = f"replay refused: {why(e)}"
         except PubSubPlusClientError as e:
             log.info("replay bind of mdd.%s failed: %s", name, e)
             reason = f"bind failed: {why(e)}"
+        except Exception as e:  # noqa: BLE001 - none known: a failed bind as well
+            # (a receive thread that cannot start, say; named with its kind)
+            log.warning("replay bind of mdd.%s failed: %r", name, e, exc_info=True)
+            reason = f"bind failed: {type(e).__name__}: {why(e)}"
+        except BaseException:
+            # an exit of another kind (none known): the hub books the system
+            # as after a failed bind. The earlier mark stands again unless
+            # the replay's flow took over (registered): that replay goes on,
+            # and its mark stays, as for one that began (_ended)
+            with self.lock:
+                took_over = name in self.receivers
+            if not took_over:
+                self._restore_mark(name, prev)
+            raise
         # refused: the queue was not emptied, so what it still holds of an
         # earlier broker replay keeps that replay's mark
-        with self.lock:
-            if prev is None:
-                self.replay_before.pop(name, None)
-            else:
-                self.replay_before[name] = prev
+        self._restore_mark(name, prev)
         if was_online:
             try:
                 self.start_system(name)
-            except PubSubPlusClientError as e:
-                log.warning("rebind mdd.%s: %s", name, e)
+            except Exception as e:  # noqa: BLE001 - unbound: the hub books it offline
+                log.warning("rebind mdd.%s: %r", name, e,
+                            exc_info=not isinstance(e, PubSubPlusClientError))
         return reason
 
     # --- the new system (demo step 4) -----------------------------------
@@ -356,7 +503,10 @@ class Mesh:
         if not self.online(NEW_SYSTEM):
             self.start_system(NEW_SYSTEM)
         with self.lock:
-            r = self.receivers[NEW_SYSTEM]
+            r = self.receivers.get(NEW_SYSTEM)
+        if r is None:   # the broker ended the new flow at once (see the log)
+            raise PubSubPlusClientError(f"the broker ended the flow of mdd.{NEW_SYSTEM} "
+                                        f"right after the bind")
         live = [t for t in self.new_subs if t in topics]
         maybe = list(dict.fromkeys([*self.new_subs, *self.new_left]))
         try:

@@ -1,6 +1,6 @@
-"""HTTP side: the static UI, one SSE stream (state + stream rows + log
-lines) and the commands of the demo script. One replica: the state and
-the SSE fan-out live in this process.
+"""HTTP side: the static UI, one SSE stream (state + stream rows, broker
+replay deliveries and log lines) and the commands of the demo script.
+One replica: the state and the SSE fan-out live in this process.
 """
 
 from __future__ import annotations
@@ -120,31 +120,48 @@ async def _body(request: Request) -> dict:
     return body
 
 
-@app.post("/api/cmd/{name}")
-async def command(name: str, request: Request):
-    body = await _body(request)
-    try:
+COMMANDS = frozenset({"burst", "traffic", "online", "onboard", "replay", "custom",
+                      "reset", "offboard"})
+
+
+def _run(name: str, body: dict) -> None:
+    """One command of the page, in a worker thread. Refused while "Reset
+    demo" runs, which first waits for those that got in before it (the
+    gate stays held until the work is done, even if the page goes)."""
+    with hub.command_gate():
         if name == "burst":
             n = int(body.get("count", 50))
-            done = await run_in_threadpool(hub.publish_changes, max(1, min(n, 500)))
-            hub.note(f"MDM hub published {done} changes, each once.")
+            done = hub.publish_changes(max(1, min(n, 500)))
+            hub.note(f"MDM hub published {done} change{'' if done == 1 else 's, each'} once.")
         elif name == "traffic":
             hub.set_traffic(float(body.get("rate", 0)))
         elif name == "online":
-            await run_in_threadpool(hub.set_online, str(body.get("system")),
-                                    bool(body.get("online")))
+            hub.set_online(str(body.get("system")), bool(body.get("online")))
         elif name == "onboard":
             subs = body.get("subscriptions", [])
-            await run_in_threadpool(hub.onboard, subs if isinstance(subs, list) else [])
+            hub.onboard(subs if isinstance(subs, list) else [])
         elif name == "replay":
             hub.replay(str(body.get("system")), _parse_time(str(body.get("start", ""))),
                        str(body.get("tier", "auto")))
         elif name == "custom":
-            await run_in_threadpool(hub.set_custom, str(body.get("topic", "")).strip())
+            hub.set_custom(str(body.get("topic", "")).strip())
         elif name == "reset":
             hub.reset()
-        else:
+        elif name == "offboard":
+            hub.offboard()
+
+
+@app.post("/api/cmd/{name}")
+async def command(name: str, request: Request):
+    body = await _body(request)
+    try:
+        if name == "reset-demo":
+            # (the page applies the reset at once: what it does after this
+            # answer is not undone by the state that carries the reset)
+            return {"ok": True, "reset_seq": await run_in_threadpool(hub.reset_demo)}
+        if name not in COMMANDS:
             raise HTTPException(404, "unknown command")
+        await run_in_threadpool(_run, name, body)
     except HTTPException:
         raise
     except (ValueError, TypeError, RuntimeError) as e:

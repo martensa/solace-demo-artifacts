@@ -28,9 +28,14 @@ nor `ssk-deployment/`:
 - lab Kubernetes: ingress-nginx, cert-manager with the lab CA, the
   registry `registry.solace.lab`, Kyverno
 
-The look: dark navy, Solace green `#00c895`, header KPIs, a demo script
-sidebar and a flow stage. No "diskless" claims: in this lab the Kafka
-log lives in PostgreSQL; only the Delta tables are in object storage.
+The look: dark navy, Solace green `#00c895`, header KPIs, the
+environment on top (hub, Solace, Nisshi, systems: every change flows
+through it live) and the steps of the script as tabs below it. The
+colours of the flow (green published, amber kept in a queue, sky into
+Nisshi, pale rings replays, white rings the own subscription) belong to
+no system; each system has a colour of its own. No
+"diskless" claims: in this lab the Kafka log lives in PostgreSQL; only
+the Delta tables are in object storage.
 
 ## Decisions (owner, 2026-12-09)
 
@@ -92,7 +97,7 @@ log lives in PostgreSQL; only the Delta tables are in object storage.
 
 ```text
  Browser https://mdd.solace.lab (ingress, lab CA)
-   |  SSE (state; items: stream rows, log lines)  +  POST commands
+   |  SSE (state; items: changes, broker replays, log lines) + POST commands
  mdd-app (pod, namespace mdd-demo, Python 3.13, FastAPI, 1 replica)
    |-- MDM hub simulator --SMF 172.17.0.1:55558--> solace-2, VPN ssk
    |-- consumers: one flow per system queue, a direct tap mdm/>, mdd-replay/>
@@ -180,7 +185,9 @@ Systems (durable exclusive queues, created by Terraform):
   `/tmp` (an emptyDir), then keeps the queue bound while it is hidden,
   so nothing left on it can fill it. A subscription a call could not
   remove, or may have added before it failed, stays on record until a
-  later call, the stop or the next start removes it
+  later call, the stop or the next start removes it. "Remove new
+  system" in step 4 (and "Reset demo") takes the subscriptions off the
+  queue while the app runs; the queue stays bound, as at start
 - Try your own subscription: a direct subscription, editable in the UI
 
 Every system queue also subscribes `mdd-replay/<system>/>`. Replays
@@ -276,14 +283,37 @@ Nisshi behaviour the design relies on:
 
 ## How Each Feature Works
 
-- **Filtering**: real Solace subscriptions; every consumer card counts
-  received and filtered messages, the stage animates each delivery.
-  Since the last reset (the new system: since its onboarding) a card
+- **Filtering**: real Solace subscriptions; every system row counts
+  received and filtered messages (the two columns are headed once above
+  the rows; a row names its second number only when its queue keeps
+  changes: kept, to deliver), and the environment animates each
+  change the tap sees: hub to Solace, Solace into every row whose
+  subscription matches (the copy for an offline system stops at its
+  queue; "Bring online" lets what it kept flow on), and over the Kafka
+  bridge into Nisshi, whose topics and Delta tables light up. Replays
+  flow into the one system's row only: Nisshi's back over the bridge,
+  the broker's from its log (the app reports those deliveries, which
+  the tap never sees). Only what happened in the last seconds is
+  animated; a reduced-motion setting or a hidden page skips it.
+  Since the last reset (the new system: since its onboarding) a row
   counts what its flow received, the replays among them (Nisshi's by
   their `mdd-replay/` topic, the broker's by a sender timestamp older
   than the bind of its last broker replay) and the live changes its
-  queue keeps: while the system is offline, and after "Bring online"
-  until the queue has delivered them. A live change routed while the
+  queue keeps: while the system is offline (from the start of its
+  unbind: a change routed in the two seconds before or seen by the tap
+  meanwhile counts once the unbind ends, unless the flow delivered it,
+  and comes off again if its delivery still lands; the same when the
+  broker ends the flow or a refused or failed replay leaves the queue
+  unbound), and after "Bring online" until the queue has delivered
+  them ("Bring online" names them all, with what a drain still owed;
+  the Nisshi copies it kept count the same way, by a counter of their
+  own, also if the system goes offline again before, unless an
+  accepted broker replay emptied the queue).
+  A live change routed while the queue rebinds for a broker replay
+  counts once the broker answers: behind the replay if it was sent
+  after the replay's bind (before it, the bind emptied it from the
+  queue and the log brings it again), behind what the queue still owed
+  if the replay was refused or failed. A live change routed while the
   queue still delivers what it kept or what a broker replay put in it
   counts when routed; that drain ends when the queue delivers the
   newest such change (by its message id, the event id) or one sent
@@ -292,7 +322,7 @@ Nisshi behaviour the design relies on:
   is the rest of what each system could have received. At start the
   queues first deliver what they kept from before it (at most 15 s;
   the header reads "starting", the commands that act on the broker
-  answer 409 and live traffic starts once it ends), and the counters
+  answer 409 and live data starts once it ends), and the counters
   begin after that.
 - **Long retention**: `retention.ms=-1` on the change log. The panel
   reads the topic configs (DescribeConfigs), the earliest and latest
@@ -335,13 +365,76 @@ Nisshi behaviour the design relies on:
   telling the publisher. It then stops and names where it stopped;
   once the system is online, a replay from that day goes on.
 - **Replay from the broker (D3)**: client-initiated replay on the
-  system's exclusive queue (Python API `ReplayStrategy.time_based`, whole
-  seconds). The bind first empties the queue, then the log replays what
-  the queue's subscriptions select. A start before the log's creation
-  is refused (sub code 143) and shown as such. Only for a system that
-  is online: the queue of an offline system keeps changes the bind
-  would delete, so "Broker log" is refused there and "Auto tier" takes
-  Nisshi, whose replay waits on the queue behind them.
+  system's exclusive queue (Python API `ReplayStrategy.time_based`,
+  whole seconds). The bind first empties the queue, then the log replays
+  what the queue's subscriptions select. A start before the log's
+  creation is refused (sub code 143), on 10.25 not by the bind: the bind
+  succeeds and the broker ends the flow a moment later (seen: 2 ms). So
+  a replay bind counts as accepted only after a second without that flow
+  event (`REPLAY_SETTLE_S`). The sub code of an end tells a refusal (143
+  and the other codes the broker answers before it replays anything)
+  from a replay that began and failed (140, 145, 149, ...). A refused
+  one, and a bind that fails (with an error of any kind), binds the
+  queue plainly again, "Broker log" fails with the reason, and "Auto
+  tier" takes Nisshi and says why (that the log does not reach back to
+  the start only for 143). Two cases are not known to happen. An error
+  that escapes the broker tier anyway fails the replay, booked like a
+  refused one (the queue bound again, or the system offline). An exit of
+  another kind fails it too ("Replay failed: interrupted"): before the
+  queue is touched, and once a flow took over (an accepted replay's,
+  which goes on, or the plain one bound again after a refusal), the
+  system stays online; out of a bind it is left offline without a rebind
+  (bring it online in step 3); after a flow is bound (the replay's, or
+  the plain one bound again after a refusal) but before it took over, or
+  as the old one is unbound, it is left offline as well, and that flow
+  can stay on the queue ahead of a new one (restart the app, as below).
+  After such an exit the system's counts can be off (replays counted as
+  live changes or the other way round, or what was still owed counted
+  wrongly) until a "Reset demo" once a change came through (one before
+  that may wait 15 s in vain and ask to be run again). A replay that
+  began counts as accepted (its bind emptied the queue): the system goes
+  offline with the broker's reason and the replay fails. While the queue
+  rebinds, the system stays online for the UI, and a second replay gets
+  "a replay is already running". Only for a system that is online: the
+  queue of an offline system keeps changes the bind would delete, so
+  "Broker log" is refused there and "Auto tier" takes Nisshi, whose
+  replay waits on the queue behind them. A system still catching up is
+  not refused (a count left over would block the broker tier for good):
+  the bind drops what its queue still had to deliver, and the replay's
+  note (or its error, when the broker ends the flow at once) says up to
+  how many. Nisshi copies routed to an online system are not counted
+  there: the bind also drops those its queue has not delivered yet,
+  unnamed (the replay log never holds them), so a broker replay should
+  start only once the "replayed" count of a Nisshi replay into it stops
+  rising.
+  Not covered (no known trigger, no click reaches it): the broker ending
+  the system's old flow in the moment the replay replaces it, with its
+  queue still open to a bind (an admin shutdown of the queue fails the
+  rebind as well and leaves the system offline, as booked). The app then
+  keeps the system booked offline although the replay binds its queue
+  again: its row shows it online and counts what that flow has not
+  delivered yet (a change, or a Nisshi copy, comes off once the flow
+  delivers it). It can count more: what was on its way while its queue
+  changed flows, then or in a second broker replay into it (what the
+  replay brings again or drops stays counted, as does what the queue
+  delivers live if it was routed more than 2 s after the old flow
+  ended), and what a flow delivers after it is unbound or ended. To set
+  it right, take it offline and bring it online in step 3: "Take
+  offline" unbinds that flow (the queue keeps collecting), "Bring
+  online" binds the queue anew and books what it kept, any such extra
+  count included, which the first change routed after it clears (the
+  queue delivers in order). A "Reset demo" before that change waits 15 s
+  for the extra count in vain and asks to be run again; an extra count
+  of changes (not of Nisshi copies) goes into its zero: the row's
+  "filtered" and the header's "filtered at the broker" read that much
+  high, "deliveries" and the share the Bandwidth panel measures that
+  much low. Once a change came through, it is quiet. Also not covered: a
+  receive thread that cannot start on a bind (the process out of
+  threads). The app books the bind as failed, but its flow can stay on
+  the queue ahead of any new one: restart the app. Only the binds of the
+  five systems' queues at start (not the new system's) fail the start
+  instead: the app closes the session, and the flow with it, and tries
+  again 5 s later.
 - **Compaction (D2)**: per compacted topic the panel counts the records
   in the log and the distinct keys, detects a sweep when the record
   count drops, and shows the next one an hour later. A material
@@ -370,8 +463,12 @@ reads every environment name). Parts:
   with acknowledgements
 - consumers: one flow per system queue (online/offline = bind/unbind;
   a flow the broker ends, a broker replay that fails midway for one,
-  turns the system offline with a note, and so does a refused broker
-  replay whose queue cannot be bound again), a direct tap on `mdm/>`
+  turns the system offline with a note, and so does a refused or failed
+  broker replay whose queue cannot be bound again; a bind whose flow the
+  broker ends at once fails with the broker's reason, and the system
+  stays offline: what that flow delivered no longer counts as kept,
+  also when the app counts it only after the failure), a
+  direct tap on `mdm/>`
   and `mdd-replay/>` for the event stream
 - Nisshi: offsets, configs, counts, replay reader, bootstrap reader,
   history seed (D4)
@@ -381,7 +478,9 @@ reads every environment name). Parts:
   opens with the id `<boot>-<seq>` of its start and each batch has
   one, so a reconnect resumes after `Last-Event-ID` instead of
   resending the ring; after an app restart the page reloads),
-  `POST /api/cmd/*` (demo script), `POST /api/query/<id>` (canned lake
+  `POST /api/cmd/*` (demo script: burst, traffic, online, onboard,
+  offboard, replay, custom, reset, reset-demo), `POST /api/query/<id>`
+  (canned lake
   queries), `GET /api/material/<id>` (inspector), `POST /api/smoke`
   (install check: one change through Solace, Nisshi and Delta),
   `GET /healthz` (probes)
@@ -400,15 +499,91 @@ step, no CDN, no web fonts, DOM built with `textContent` only.
   broker, retained in Nisshi), connection dot (green connected, amber
   starting, red connecting or, once the broker session ended for good,
   "broker session lost: restart the app")
-- sidebar: demo script with action buttons, live traffic, reset (UI
-  counters only, never data), "What just happened"
-- stage: MDM hub, Solace (VPN, topic anatomy, last topic), the systems;
-  below the broker the Kafka bridge and the Nisshi node with its three
-  topics
-- panels: latest value (compaction), long retention, Delta analytics,
-  event stream with payload view, and a neutral version of the business
-  value calculator ("Bandwidth": assumptions as inputs, no currency
-  presets); the replay result shows under step 5 in the sidebar
+- the page fits the screen (from 1180 x 700): the left column and the
+  environment stay in view, only the log and the open tab scroll (from
+  1301 x 861 the head of the open step stays, except in steps 7 and 8,
+  whose result tables scroll on their own); smaller screens scroll as a
+  whole, below 900 px wide on one column without the wires
+- left: step 1 (Ready: checks and a badge; a system taken offline in
+  step 3 is amber, not red) and "What just happened"
+- environment: the MDM hub (count, catalog, "Start live data" with a
+  rate, "Publish 20", "Reset demo"; a double click on "Start live data",
+  on "Reset demo" or on a button in the head of a step counts as one,
+  also once it reads "Stop live data" or "Bring online", and when the
+  second click lands on the button that took the place of the first (in
+  step 4, or the "Next" of the step it opened) or on a tab (a smaller
+  screen scrolls the tab of the step it opened into view, the tab bar
+  under the pointer); a publish button publishes on every click it
+  takes; one in a step is dimmed and takes none while its burst is still
+  being sent), Solace (VPN, the topic levels until the first change,
+  then the last topic and the systems it reached), the Kafka bridge,
+  Nisshi (its three topics and two Delta tables), and the rows of the
+  systems, the new system and the own subscription (both dashed until
+  steps 4 and 2 add them; the units of their two numbers head the list
+  once, and a system with replayed changes shows a "replayed" pill in
+  place of its queue, which its tooltip names). Wires in SVG (a durable
+  queue dashed), the changes as particles on a canvas over them, a
+  legend of their colours under the hub. A system offline: its copies
+  stop at its queue, an amber marker on its wire counts what the queue
+  keeps (and, once back, what it still delivers; from a thousand in
+  short, such as 1.2k, the row has the exact count). Back online, the
+  queue delivers it into the row (also the copies that stopped there
+  before a state counted them, when "Bring online" comes right after a
+  publish), and while it still catches up (right after "Bring online",
+  or a backlog in two states in a row; one state alone is a change in
+  flight, and a click that draws the rows again is no second state) the
+  new copies stop at the queue too, behind it, and a few amber particles
+  a second go on from the queue into the row (no longer once its count
+  has not fallen for 30 s); the state that shows it caught up draws
+  those that stopped since the state before (or since the drain began,
+  while it still ran) into the row. Taken offline and back before the
+  next state, it drains only the copies sent since (the first drain
+  showed the count). A drain starts only once the one before is in the
+  row, and the copies behind it follow one by one, 40 ms apart, not as
+  one dot; those more than 2 s behind its end (once it is in the row:
+  behind now) come in together, so a flood never holds up what follows
+  for long (a page sent to the background lands what is in flight at
+  once: then no copy waits for a drain). Drains asked for faster than
+  they play (outages a second or two apart, or a few seconds apart with
+  a publish in each, while live data runs at 10 a second; or several
+  publishes in each, at any rate) let the animation fall behind; it
+  catches up once they stop (at its peak, once 360 dots are in flight in
+  all, new ones on any wire are left out), and the counts are not
+  affected. A Kafka bridge that owes Nisshi changes (those the broker
+  took; a reset keeps the debt) but Nisshi shows no new one for 30 s:
+  its copies stop halfway, the bridge turns amber, its Ready check red
+  ("bridge stalled")
+- tabs for steps 2 to 8 (keys 2 to 8 unless a field has focus, the
+  arrow keys in the tab bar, the hash `#<step id>` such as `#replay`
+  keeps the tab across a reload; each tab keeps its scroll position):
+  each has a head with the title, what to do, the key point to say and
+  its buttons. A step done (4 and 5 once their job is) gets a green mark
+  and a "Next" button (kept for the session of the page until the next
+  "Reset demo" or app restart). Panels: event stream (a list box, arrow
+  keys) with
+  payload view, own subscription and a neutral business value
+  calculator ("Bandwidth": assumptions as inputs, no currency presets);
+  outage facts; bootstrap bars; replay time line (log scale) with the
+  replayed changes; retention facts and chart; Delta tables and canned
+  SQL; compaction and the material inspector
+- "Reset demo" (two clicks within 4 s; a double click counts as one) is
+  the backend's `reset-demo`: live data off, every system online, the
+  new system and the own subscription removed; then it waits until the
+  queues are quiet (at most 15 s, else the log says to reset again; not
+  for a queue it could not bind, which delivers nothing),
+  sets the counters to zero and clears stream, replays and log. The
+  snapshot's `reset_seq` tells every open page to drop what it shows
+  from before (and to go back to tab 2); the page that asked applies it
+  as soon as the command answers with it, so what is clicked next stays.
+  A page opened later only forgets the step marks. A part the broker
+  refuses is named in the log, the rest still happens. It first waits
+  for the commands that got in before it (at most 15 s), then is
+  refused while a replay or an onboarding runs (also one such a
+  command started). While it runs, the
+  backend refuses every other command and job (409, "the demo resets;
+  try again in a moment") and a second reset ("a reset already runs");
+  the page that asked dims its controls until the answer. Data is
+  never reset
 
 ## Install, Uninstall, Preflight
 
@@ -509,6 +684,10 @@ delete is not tested.
 9. D3: replay log and client-initiated replay on 10.25.
    Result (2026-12-10): yes; a broker replay into E-commerce from ten
    minutes back delivered 8 changes, to that system only.
+   Result (2026-12-13): a start six months back, before the log's
+   creation, is not refused by the bind: the broker ends the flow about
+   2 ms later (flow event, sub code 143). The app now waits a second
+   for that event before it counts a broker replay as started.
 
 ## Out of Scope for Now
 
