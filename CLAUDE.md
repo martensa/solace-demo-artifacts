@@ -107,8 +107,7 @@ cd master-data-demo
                  # its topics and schema keys
 ```
 
-Details: `master-data-demo/README.md`; decisions, facts and spike
-results: `master-data-demo/DESIGN.md`.
+Details: `master-data-demo/README.md`.
 
 ## Terraform Conventions (event-mesh-deployment)
 

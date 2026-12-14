@@ -1,4 +1,4 @@
-"""History seed (decision D4): 24 months of master data changes, written
+"""History seed: 24 months of master data changes, written
 through the Kafka API with historic record timestamps, oldest first, as
 the import from the legacy system.
 

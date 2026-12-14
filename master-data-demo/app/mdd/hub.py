@@ -423,8 +423,10 @@ class Hub:
                     if n in self.offline_since:
                         # (right after the unbind the ended flow may still
                         # deliver it: then it comes off again; so does what
-                        # a flow that binds its queue all the same delivers,
-                        # DESIGN.md "Not covered")
+                        # a flow that binds its queue all the same delivers:
+                        # a broker replay's flow, bound as the broker ended
+                        # the old one, leaves the system booked offline;
+                        # nothing is known to trigger that)
                         pend = self.in_flight.get(n)
                         if (pend is not None and now - pend[2] > LATELY_S
                                 and not self.mesh.online(n)):
@@ -637,9 +639,9 @@ class Hub:
                 if name in self.offline_since:
                     # booked offline already. A flow bound all the same (a
                     # broker replay bound the queue again as the broker
-                    # ended the old flow; DESIGN.md, "Not covered") goes, so
-                    # that "Bring online" binds the queue anew and books
-                    # what it kept
+                    # ended the old flow; nothing is known to trigger that)
+                    # goes, so that "Bring online" binds the queue anew and
+                    # books what it kept
                     if self.mesh.online(name):
                         self.mesh.stop_system(name)
                         self.note(f"{label} is offline. Its durable queue keeps collecting "

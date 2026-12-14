@@ -48,7 +48,9 @@ locals {
   # substitution expression: the change log keeps the whole Solace topic
   # (a replay rebuilds the topic from it); the lake topics take a JSON
   # string (Nisshi parses a lake key as JSON), the id levels of the topic
-  # in quotes. $${ is the Terraform escape for a literal ${.
+  # in quotes. $${ is the Terraform escape for a literal ${. No
+  # userPropertyAsString in a key: broker 10.25.0.208 has a known
+  # corrupt-key bug that 10.26.5 fixed.
   bridges = {
     "changes" = {
       subscription = "mdm/>"

@@ -570,7 +570,7 @@ ensure_topic() {
   die "could not create topic $name in pod $SSK_POD (exit $rc, output above)."
 }
 
-# --- SSK broker: the demo's schema keys in ConfigMap ssk-schemas (D1) -------
+# --- SSK broker: the demo's schema keys in ConfigMap ssk-schemas ------------
 # Server-side apply with the demo's own field manager and without
 # --force-conflicts: SSK's own keys and labels are never touched, and a
 # re-run of ssk-deployment/start.sh keeps the demo's keys (they are not

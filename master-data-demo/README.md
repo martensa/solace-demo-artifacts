@@ -16,7 +16,6 @@ What the presenter shows from the UI:
 - analytics: SQL on the Delta tables that Nisshi writes itself
 - compaction: the latest value per material, older versions swept
 
-Design, decisions and the facts behind them: [DESIGN.md](DESIGN.md).
 Presenter script: [talk-track.md](talk-track.md).
 
 ## Architecture

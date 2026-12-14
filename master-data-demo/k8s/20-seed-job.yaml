@@ -1,4 +1,4 @@
-# History seed (decision D4): 24 months of changes, written once through
+# History seed: 24 months of changes, written once through
 # the Kafka API with historic timestamps (python -m mdd.seed). It decides
 # for the three topics together: it writes into empty topics, finishes
 # an interrupted seed (in any later month too), never extends a complete

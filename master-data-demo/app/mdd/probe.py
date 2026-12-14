@@ -1,4 +1,4 @@
-"""Checks of the demo path, run in the app image (spikes, install smoke).
+"""Checks of the demo path, run in the app image (lab checks, install smoke).
 
   python -m mdd.probe smf                      SMF login, direct round trip
   python -m mdd.probe kafka                    topics: watermarks, configs
@@ -10,6 +10,9 @@
   python -m mdd.probe replay SYSTEM ISO|all S  broker replay, count S seconds
   python -m mdd.probe lake [QUERY [k=v ...]]   Delta stats or a canned query
   python -m mdd.probe smoke                    one change through to Delta
+
+raw sends the payload unchecked: never an invalid one below mdm/, since
+what the Kafka sender does with a record a lake topic rejects is untested.
 """
 
 from __future__ import annotations
