@@ -129,8 +129,13 @@ once the queues delivered what they still held (at most 15 s),
 counters, stream and log cleared and the page back on tab 2. It never
 touches data: topics, Delta tables and the history stay.
 
-The page fits the screen from 1180 x 700 pixels (on a laptop, full
-screen helps); smaller windows scroll as a whole.
+The page fits the screen from 1180 x 700 pixels of page area at 100%
+zoom (on a laptop, full screen helps); smaller windows scroll as a
+whole. At 900 pixels wide or less (zooming in narrows the page) it
+shows one column, without the wires, the moving changes, the queue
+markers and the legend. With Reduce motion on (macOS: System Settings,
+Accessibility, Display) no change moves either; rows and counters still
+update.
 
 Compaction runs at the broker's hourly maintenance sweep
 (`SSK_MAINTENANCE_INTERVAL` of SSK, 1 h). Until the next sweep a
@@ -239,6 +244,21 @@ the whole lake.
   only `mdd.*`, and the password stays in the Secret `mdd-solace`.
   Closing the gap needs an owner and permission `no-access` on SSK's
   queues, a change in `ssk-deployment/`.
+- Each system queue keeps up to 40 MB, tens of thousands of changes:
+  more than an hour of live data at 10 changes per second even for the
+  Analytics loader, which takes every change. Once full, the queue
+  drops every further change for its system without telling the hub
+  (no NACK: the publish still reaches the other queues and Nisshi), and
+  the system's row still counts the dropped changes as kept. Once the
+  system is back online, a replay (step 5) from the start of the outage
+  fills the gap.
+- Delta time travel reaches back only about 1 to 2.5 hours: besides
+  compacting the topics, the hourly maintenance sweep rewrites the
+  Delta files (same rows, none removed), and SSK's CronJob `lake-maint`
+  (every 30 minutes) vacuums the files replaced more than an hour ago
+  (a lab value; Delta's default is 7 days). "Catalog as of a date"
+  (step 7) needs no time travel: it filters on `changed_at` and so
+  reaches back through the whole history.
 
 ## Files
 

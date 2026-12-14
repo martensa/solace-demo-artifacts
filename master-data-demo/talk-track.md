@@ -20,6 +20,17 @@ Key message: **publish once, filter at the broker, keep every change.**
   step 1 are green except "Kafka bridge: waiting for the first change"
   (amber until the first change of step 2), and the connection dot in the
   header is green.
+- Give the browser at least 1180 x 700 pixels of page area at 100% zoom
+  (full screen on a laptop): then the page fits the screen. At 900
+  pixels wide or less (zooming in narrows the page) it drops the wires,
+  the moving changes, the amber queue markers and the legend. Keep
+  Reduce motion off (macOS: System Settings, Accessibility, Display), or
+  no change moves.
+- Start step 5 at least 10 minutes after an install that created the
+  replay log: the first install, and one after `./uninstall.sh`, an SSK
+  redeploy or a recreated solace-2 (a re-run on a healthy install keeps
+  the log). The log reaches back only to its creation, so until then
+  "10 minutes ago" comes from Nisshi, not the broker log.
 - Optional browser tabs: `https://kafka.solace.lab` (Kafbat UI, topics
   `mdm.*`) and `https://lake.solace.lab` (RustFS console, bucket
   `lake`).
@@ -85,6 +96,12 @@ the hub for a steady flow).
   `mdm/material/*/v1/*/ELEC/>` (or type one and click "Subscribe"):
   wildcards on any level, live. The row "Your subscription" counts its
   changes; the stream marks them with a ring. "Remove" takes it away.
+- To type your own subscription (step 4's "Custom subscription" takes
+  the same): `mdm/material/<action>/v1/<type>/<group>/<id>` and
+  `mdm/material-site/<action>/v1/<region>/<site>/<id>`. Actions
+  created, updated, discontinued; types FIN, SEMI, RAW, TRD; groups
+  ELEC, MECH, CHEM, PACK; region and site EU/DE01, EU/NL01, AM/US01,
+  AM/MX01, AP/CN01; ids M-100001 and up.
 - Optional, at the end: "Bandwidth" (the right pane of tab 2, below "Try
   your own subscription"; scroll that pane if needed) compares every
   system taking the full feed against broker filtering, with the share
@@ -106,7 +123,8 @@ offline", then "Publish 20" a few times.
 ## 4. Onboard a New System
 
 Pick a preset (for example "Finished goods (FIN)") or "Custom
-subscription", then click "Bootstrap and go live".
+subscription" (the topic levels are in step 2), then click
+"Bootstrap and go live".
 
 - The row "New system" first loads the latest value of every matching
   material from the compacted topic, then continues live on its
@@ -128,6 +146,9 @@ the source: try "10 minutes ago" first, then "6 months ago".
   extra infrastructure). Any older date comes from Nisshi: the broker
   refuses a start before its log, and the result says that Nisshi took
   over.
+- The replay log reaches back only to its creation: in the first 10
+  minutes after an install that created it, Nisshi serves "10 minutes
+  ago" too (see Before the Session).
 - The time line shows the two tiers; its marker follows the start you
   pick (dates in UTC). Replayed changes flow only into the chosen
   system's row, as pale rings (from Nisshi back up the Kafka bridge
@@ -175,6 +196,14 @@ of one material".
   Databricks, DuckDB, Trino) reads the same tables.
 - Say: compaction never touches Delta, so the full history stays
   queryable while the topic keeps only the latest value.
+- If asked about time travel: "Catalog as of a date" needs none. It
+  counts each material in its latest version up to that date
+  (`changed_at`, in the SQL `value_changed_at`), so any date of the two
+  years works. Delta time travel itself reaches back only about 1 to
+  2.5 hours in this lab: besides compacting the topics, the hourly
+  sweep rewrites the Delta files (same rows, none removed), and the
+  replaced files are vacuumed after an hour (a lab value; Delta's
+  default is 7 days).
 
 ## 8. Compaction
 
@@ -213,6 +242,14 @@ One publish from the source, three views of the same stream:
   system subscribes to v2 first.
 - **How fast is compaction?** The broker sweeps hourly in this lab; the
   interval is a broker setting.
+- **How long can a system stay offline?** As long as its queue has
+  room: 40 MB in this lab, tens of thousands of changes. That is more
+  than an hour at the fastest live rate (10 changes per second), even
+  for the Analytics loader, which takes every change. A full queue
+  drops any further change for that system, but Nisshi still keeps
+  every change: once the system is back, a replay (step 5) from the
+  start of the outage fills the gap. A production queue is sized for
+  the longest outage.
 - **Deletes?** Master data is discontinued, not deleted: status
   `DISCONTINUED`, the last value stays.
 - **Security?** The lab has no login on the UI, and all systems of the
@@ -230,6 +267,11 @@ One publish from the source, three views of the same stream:
   (at most 15 s), then it turns green. Red "broker session lost:
   restart the app": the app gave up its broker session; restart it
   (`kubectl -n mdd-demo rollout restart deployment/mdd-app`).
+- No change moves along the wires, or the wires are gone: the page is
+  900 pixels wide or less (zooming in narrows it), or Reduce motion is
+  on (macOS: System Settings, Accessibility, Display). Rows and
+  counters still update; widen the window, zoom back to 100% or turn
+  Reduce motion off.
 - A system shows offline: click "Bring online" in step 3. The broker can
   end a system's flow too (a broker replay that fails midway, for one):
   the log then says so, and "Bring online" binds it again. If the
