@@ -23,6 +23,11 @@ solace-2, its topics `mdm.*` with their schema keys in SSK's
 ConfigMap `ssk-schemas`, and no change to `ssk-deployment/` or
 `event-mesh-deployment/`.
 
+The EuroCIS 2027 GEBIT + Solace price agent showcase
+(`gebit-price-agent-demo/`) runs on SAM in the lab and on AKS. Read
+`gebit-price-agent-demo/CLAUDE.md` first for any work on it: status,
+owner decisions, safety rules and the pickup checklist.
+
 The Agent Mesh and SSK deployments depend on cluster infrastructure
 from the companion repository
 [`solace-lab-infrastructure`](https://github.com/martensa/solace-lab-infrastructure)
@@ -173,6 +178,10 @@ inside one of these subdirs, prefer the per-project guide:
   (Kafka API; PostgreSQL engine plus Delta lake on RustFS) and the
   Message VPN `ssk` on solace-2. Fixed names, upstream identifiers,
   conventions, known facts and pitfalls.
+- `gebit-price-agent-demo/CLAUDE.md` -- EuroCIS GEBIT price agent on
+  SAM (lab and AKS): status, owner decisions, working agreements,
+  safety rules, platform pitfalls and the next session pickup. Written
+  as the handoff for sessions under another account.
 
 ## Writing Documentation
 
